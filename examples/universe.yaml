@@ -1,0 +1,37 @@
+# Example universe configuration for eod-market-data
+base_currency: EUR
+start_date: "2025-12-30"
+ytd_anchor: "2025-12-31"
+
+securities:
+  - isin: US0000000001
+    bloomberg: ACME US
+    name: Acme Corp
+    asset_class: Equity
+    currency: USD
+    yf_ticker: ACME
+    fx_pair: EURUSD=X
+
+  - isin: GB0000000002
+    bloomberg: DEMO LN
+    name: Demo PLC
+    asset_class: Equity
+    currency: GBP
+    yf_ticker: DEMO.L
+    fx_pair: EURGBP=X
+    price_divisor: 100.0
+    av_symbol: DEMO.LON
+    lse:
+      tidm: DEMO
+      sedol: "0000001"
+      segment: SET1
+      quote_unit: GBX
+      yahoo_close_compatible: true
+
+  - isin: DE0000000003
+    bloomberg: EURO GR
+    name: Euro Index ETF
+    asset_class: Equity ETF
+    currency: EUR
+    yf_ticker: EURO.DE
+    fx_pair: ""

@@ -1,0 +1,64 @@
+[project]
+name = "eod-market-data"
+version = "0.1.0"
+description = "Canonical EOD market-data CSV time-series store, exchange-calendar awareness, split-boundary guards, and pluggable multi-source price/FX/rate feeds"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "benjamin-di" }]
+requires-python = ">=3.11"
+keywords = ["market-data", "finance", "eod", "fx", "exchange-calendars", "yfinance", "twelvedata", "treasury"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Financial and Insurance Industry",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Office/Business :: Financial :: Investment",
+]
+dependencies = [
+    "exchange-calendars>=4.5,<5",
+    "pandas>=2.2,<3.1",
+    "PyYAML>=6,<7",
+    "requests>=2.32,<3",
+    "yfinance>=0.2.50,<2",
+]
+
+[project.scripts]
+eod-data = "eod_market_data.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/benjamin-di/eod-market-data"
+Issues = "https://github.com/benjamin-di/eod-market-data/issues"
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "ruff>=0.14",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/eod_market_data"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "S", "RUF"]
+ignore = ["S101", "S310", "RUF001", "RUF002", "RUF003"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S", "E501", "B905"]
