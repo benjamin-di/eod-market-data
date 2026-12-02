@@ -163,9 +163,15 @@ def _live_fetch_candidate(query: str, *, cache: _LiveFetchCache) -> dict[str, An
     if cached is not None:
         return cached
     cands = [c for c in resolve(query, limit=5) if c.fetchable_by]
-    if len(cands) != 1:
+    if not cands:
         return None
-    cand = cands[0]
+    if len(cands) == 1:
+        cand = cands[0]
+    else:
+        exact = [c for c in cands if c.ticker.lower() == cache_key or c.instrument_id.lower() == cache_key]
+        if len(exact) != 1:
+            return None
+        cand = exact[0]
     cal = default_calendar()
     now_utc = datetime.now(UTC)
     end_d = now_utc.date()

@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.8.1] - 2026-12-02
+
+### Fixed
+
+- Add `cdn-api.cboe.com`, `data-api.ecb.europa.eu`, `athens.euronext.com`, `money.tmx.com`, and `www.stoxx.com` to `ALLOWED_EGRESS_HOSTS` so Cboe redirects and official European/TMX feeds pass egress validation.
+- Include the `[centralbank]` extra in the container `Dockerfile` so live `ecb` FX lookups (e.g. `EUR/USD`) work out of the box in `eod-data-mcp`.
+- Add direct Nasdaq quote-info fallback in `symbology._search_nasdaq` and exact-ticker disambiguation in `_live_fetch_candidate` so US ticker lookups (e.g. `AAPL`) resolve reliably without persisting to SQLite.
+
+### Upgrade
+
+- Action required: None.
+- Rollback: compatible with `0.8.0`; no schema or wire changes.
+
 ## [0.8.0] - 2026-12-02
 
 ### Security

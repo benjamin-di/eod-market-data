@@ -530,7 +530,7 @@ def _search_nasdaq(query: str, *, get_bytes=http_get_bytes) -> list[Candidate]:
         )
         rows = json.loads(raw.decode("utf-8")).get("data") or []
     except Exception:
-        return []
+        rows = []
     out: list[Candidate] = []
     for row in rows[:8]:
         if not isinstance(row, dict):
@@ -555,6 +555,32 @@ def _search_nasdaq(query: str, *, get_bytes=http_get_bytes) -> list[Candidate]:
                 sources={"nasdaq": sym},
             )
         )
+    if not out and re.fullmatch(r"[A-Za-z][A-Za-z0-9.-]{0,5}", query.strip()):
+        sym = query.strip().upper()
+        for assetclass, kind in (("stocks", "equity"), ("etf", "etf")):
+            info_url = f"https://api.nasdaq.com/api/quote/{urllib.parse.quote(sym)}/info?assetclass={assetclass}"
+            try:
+                raw_info = get_bytes(info_url, timeout=10.0)
+                info = (json.loads(raw_info.decode("utf-8")) or {}).get("data") or {}
+            except Exception:
+                info = {}
+            if isinstance(info, dict) and str(info.get("symbol") or "").upper() == sym:
+                exch = str(info.get("exchange") or "").upper()
+                mic = "XNYS" if "NYSE" in exch else "XNAS"
+                name = str(info.get("companyName") or sym).strip()
+                out.append(
+                    Candidate(
+                        instrument_id=f"{mic}:{sym}:USD",
+                        name=name,
+                        kind=kind,
+                        currency="USD",
+                        mic=mic,
+                        ticker=sym,
+                        fetchable_by=("nasdaq",),
+                        sources={"nasdaq": sym},
+                    )
+                )
+                break
     return out
 
 

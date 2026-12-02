@@ -1,6 +1,6 @@
 [project]
 name = "eod-market-data"
-version = "0.8.0"
+version = "0.8.1"
 description = "Zero-dependency EOD market-data SQLite foundation, official exchange & central-bank feeds, and MCP-ready QueryService"
 readme = "README.md"
 license = "MIT"
