@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.6.1] - 2026-12-02
+
+### Added
+
+- **Twelve Data 17:00 NY Spot Precious Metals (`twelvedata_spot`):** Ported the validated 16:00–17:00 `America/New_York` `XAU/USD` (and `XAG/USD`) spot metals `PullSource` (`TwelveDataSpotSource`, `parse_twelvedata_spot_metal`) into SQLite `MarketDB` + CLI `eod-data sync` with strict `meta` validation, 17:05 NY completion guard, and 35-day chunking.
+
+### Upgrade
+
+- Action required: None (additive patch release).
+- Rollback: Pin `eod-market-data==0.6.0`.
+
 ## [0.6.0] - 2026-12-02
 
 ### Added

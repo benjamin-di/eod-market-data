@@ -52,7 +52,13 @@ from .swaps import (
 )
 from .taiwan import TaifexSource, TwseSource, parse_taifex_futures_csv, parse_twse_day_all_csv
 from .treasury import TreasurySource, parse_treasury_csv
-from .twelvedata import TwelveDataFxSource, parse_twelvedata_bars, parse_twelvedata_fx
+from .twelvedata import (
+    TwelveDataFxSource,
+    TwelveDataSpotSource,
+    parse_twelvedata_bars,
+    parse_twelvedata_fx,
+    parse_twelvedata_spot_metal,
+)
 
 __all__ = [
     "AsxSource",
@@ -86,6 +92,7 @@ __all__ = [
     "TmxSource",
     "TreasurySource",
     "TwelveDataFxSource",
+    "TwelveDataSpotSource",
     "TwseSource",
     "WorldBankCommoditySource",
     "ZceFuturesSource",
@@ -122,6 +129,7 @@ __all__ = [
     "parse_treasury_csv",
     "parse_twelvedata_bars",
     "parse_twelvedata_fx",
+    "parse_twelvedata_spot_metal",
     "parse_twse_day_all_csv",
     "parse_worldbank_cmo_xlsx",
     "parse_zce_daily_txt",

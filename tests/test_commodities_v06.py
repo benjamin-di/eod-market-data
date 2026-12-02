@@ -5,7 +5,7 @@ from __future__ import annotations
 import io
 import unittest
 import zipfile
-from datetime import date
+from datetime import UTC, date, datetime
 
 from eod_market_data.models import ProviderSchemaError
 from eod_market_data.sources import (
@@ -13,11 +13,13 @@ from eod_market_data.sources import (
     EiaSpotSource,
     FetchTarget,
     ShfeIneFuturesSource,
+    TwelveDataSpotSource,
     WorldBankCommoditySource,
     ZceFuturesSource,
     parse_boc_bcpi,
     parse_eia_spot_html,
     parse_shfe_ine_json,
+    parse_twelvedata_spot_metal,
     parse_worldbank_cmo_xlsx,
     parse_zce_daily_txt,
 )
@@ -130,6 +132,57 @@ class CommoditiesV06Tests(unittest.TestCase):
             ZceFuturesSource(),
             WorldBankCommoditySource(),
             BankOfCanadaSource(mode="bcpi"),
+            TwelveDataSpotSource(),
         ):
             self.assertTrue(src.name)
             self.assertEqual(src.basis, "unadjusted")
+
+    def test_twelvedata_spot_metal_1700_ny_and_guards(self):
+        payload = {
+            "status": "ok",
+            "meta": {
+                "symbol": "XAU/USD",
+                "interval": "1h",
+                "currency_base": "Gold Spot",
+                "currency_quote": "US Dollar",
+                "type": "Precious Metal",
+            },
+            "values": [
+                {"datetime": "2026-12-01 15:00:00", "close": "4100.0"},
+                {"datetime": "2026-12-01 16:00:00", "close": "4112.5"},
+            ],
+        }
+        # Completed after 17:05 NY (22:05 UTC in EST)
+        batch = parse_twelvedata_spot_metal(
+            payload,
+            instrument_id="CMD:XAUUSD.CLOSE",
+            symbol="XAU/USD",
+            start=date(2026, 12, 1),
+            end=date(2026, 12, 1),
+            now=datetime(2026, 12, 1, 22, 10, tzinfo=UTC),
+        )
+        self.assertEqual(len(batch.bars), 1)
+        self.assertAlmostEqual(batch.bars[0].close, 4112.5)
+
+        # Rejected before 17:05 NY completion
+        with self.assertRaises(ProviderSchemaError):
+            parse_twelvedata_spot_metal(
+                payload,
+                instrument_id="CMD:XAUUSD.CLOSE",
+                symbol="XAU/USD",
+                start=date(2026, 12, 1),
+                end=date(2026, 12, 1),
+                now=datetime(2026, 12, 1, 21, 50, tzinfo=UTC),
+            )
+
+        # Rejected on meta mismatch
+        bad_meta = {**payload, "meta": {**payload["meta"], "currency_quote": "Euro"}}
+        with self.assertRaises(ProviderSchemaError):
+            parse_twelvedata_spot_metal(
+                bad_meta,
+                instrument_id="CMD:XAUUSD.CLOSE",
+                symbol="XAU/USD",
+                start=date(2026, 12, 1),
+                end=date(2026, 12, 1),
+                now=datetime(2026, 12, 1, 22, 10, tzinfo=UTC),
+            )

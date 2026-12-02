@@ -46,6 +46,7 @@ from .sources import (
     TmxSource,
     TreasurySource,
     TwelveDataFxSource,
+    TwelveDataSpotSource,
     TwseSource,
     WorldBankCommoditySource,
     ZceFuturesSource,
@@ -124,6 +125,8 @@ def _builtin_source(name: str, calendar: Any) -> Any:
         return AsxSource()
     if name == "twelvedata":
         return TwelveDataFxSource()
+    if name == "twelvedata_spot":
+        return TwelveDataSpotSource()
     if name == "ecb":
         return CentralBankFxSource()
     if name == "centralbank":
