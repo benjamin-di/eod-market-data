@@ -1,0 +1,65 @@
+{
+  "source_policies": {
+    "default": ["manual", "lse", "euronext", "hkex", "nasdaq", "yfinance"],
+    "fx_rate": ["manual", "ecb", "twelvedata"],
+    "yield_pct": ["manual", "treasury"]
+  },
+  "instruments": [
+    {
+      "instrument_id": "XNAS:ACME",
+      "kind": "equity",
+      "price_unit": "currency",
+      "currency": "USD",
+      "mic": "XNAS",
+      "name": "Acme Corp",
+      "identifiers": [
+        { "scheme": "isin", "value": "US0000000001" }
+      ],
+      "sources": {
+        "nasdaq": "ACME",
+        "yfinance": "ACME"
+      }
+    },
+    {
+      "instrument_id": "XLON:DEMO:GBP",
+      "kind": "equity",
+      "price_unit": "currency",
+      "currency": "GBP",
+      "mic": "XLON",
+      "name": "Demo PLC",
+      "identifiers": [
+        { "scheme": "isin", "value": "GB0000000002" }
+      ],
+      "sources": {
+        "lse": {
+          "symbol": "DEMO",
+          "isin": "GB0000000002",
+          "sedol": "0000001",
+          "segment": "SET1",
+          "quote_unit": "GBX"
+        },
+        "yfinance": {
+          "symbol": "DEMO.L",
+          "quote_divisor": 100.0
+        }
+      }
+    },
+    {
+      "instrument_id": "XPAR:EURO:EUR",
+      "kind": "equity",
+      "price_unit": "currency",
+      "currency": "EUR",
+      "mic": "XPAR",
+      "name": "Euro Demo SA",
+      "identifiers": [
+        { "scheme": "isin", "value": "FR0000000003" }
+      ],
+      "sources": {
+        "euronext": {
+          "symbol": "FR0000000003-XPAR",
+          "isin": "FR0000000003"
+        }
+      }
+    }
+  ]
+}

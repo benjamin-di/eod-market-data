@@ -1,0 +1,492 @@
+"""Zero-dependency stdlib-only read path (`ReadStore`) for live WAL and immutable snapshots."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from collections.abc import Sequence
+from contextlib import closing
+from datetime import date, timedelta
+from pathlib import Path
+from typing import Any
+
+from .actions import adjust_bars
+from .models import (
+    CorporateAction,
+    Identifier,
+    Instrument,
+    InstrumentNotFoundError,
+    InvalidRangeError,
+    ResolvedBar,
+    ResolvedPoint,
+    SnapshotError,
+    ValidationError,
+)
+from .schema import verify_readable_schema
+
+MAX_STALENESS_DAYS = 3650
+
+
+def _escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _validate_staleness(days: int) -> int:
+    if isinstance(days, bool) or not isinstance(days, int) or not (0 <= days <= MAX_STALENESS_DAYS):
+        raise ValidationError(f"max_staleness_days must be between 0 and {MAX_STALENESS_DAYS}, got {days!r}")
+    return days
+
+
+class ReadStore:
+    """Read-only market-data reader (stdlib only, connection-per-call for thread safety).
+
+    Use `ReadStore.open(path)` for live WAL databases (`mode=ro`) and
+    `ReadStore.open_snapshot(path)` for `VACUUM INTO` artefacts (`mode=ro&immutable=1`).
+    """
+
+    def __init__(self, path: str | Path, *, immutable: bool = False) -> None:
+        self.path = Path(path)
+        self.immutable = immutable
+        if not self.path.is_file():
+            raise SnapshotError(f"Database file does not exist: {self.path}")
+        with closing(self._connect()) as conn:
+            verify_readable_schema(conn)
+
+    @classmethod
+    def open(cls, path: str | Path) -> ReadStore:
+        """Open a live WAL SQLite database in read-only mode (`mode=ro`)."""
+        return cls(path, immutable=False)
+
+    @classmethod
+    def open_snapshot(cls, path: str | Path) -> ReadStore:
+        """Open a `VACUUM INTO` snapshot with `immutable=1` (safe on read-only mounts)."""
+        return cls(path, immutable=True)
+
+    def _connect(self) -> sqlite3.Connection:
+        suffix = "mode=ro&immutable=1" if self.immutable else "mode=ro"
+        uri = f"file:{self.path.resolve().as_posix()}?{suffix}"
+        conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 5000")
+        return conn
+
+    def source_policy(self, scope: str = "default") -> list[str]:
+        """Return ordered provider preference list for `scope`, falling back to `default`."""
+        with closing(self._connect()) as conn:
+            for candidate in (scope, "default"):
+                row = conn.execute(
+                    "SELECT providers_json FROM source_policy WHERE scope = ?",
+                    (candidate,),
+                ).fetchone()
+                if row is not None:
+                    return list(json.loads(row["providers_json"]))
+        return ["manual"]
+
+    def list_instruments(self, *, kind: str | None = None) -> list[Instrument]:
+        with closing(self._connect()) as conn:
+            if kind is not None:
+                rows = conn.execute(
+                    "SELECT * FROM instruments WHERE kind = ? ORDER BY instrument_id",
+                    (kind,),
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM instruments ORDER BY instrument_id").fetchall()
+        return [
+            Instrument(
+                instrument_id=r["instrument_id"],
+                kind=r["kind"],
+                price_unit=r["price_unit"],
+                currency=r["currency"],
+                mic=r["mic"],
+                name=r["name"],
+                meta=json.loads(r["meta_json"]),
+            )
+            for r in rows
+        ]
+
+    def get_instrument(self, instrument_id: str) -> Instrument:
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT * FROM instruments WHERE instrument_id = ?",
+                (instrument_id,),
+            ).fetchone()
+        if row is None:
+            raise InstrumentNotFoundError(f"Unknown instrument: {instrument_id!r}")
+        return Instrument(
+            instrument_id=row["instrument_id"],
+            kind=row["kind"],
+            price_unit=row["price_unit"],
+            currency=row["currency"],
+            mic=row["mic"],
+            name=row["name"],
+            meta=json.loads(row["meta_json"]),
+        )
+
+    def get_identifiers(self, instrument_id: str, *, scheme: str | None = None) -> list[Identifier]:
+        with closing(self._connect()) as conn:
+            if scheme is not None:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM identifiers
+                    WHERE instrument_id = ? AND scheme = ?
+                    ORDER BY valid_from
+                    """,
+                    (instrument_id, scheme),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM identifiers
+                    WHERE instrument_id = ?
+                    ORDER BY scheme, valid_from
+                    """,
+                    (instrument_id,),
+                ).fetchall()
+        return [
+            Identifier(
+                instrument_id=r["instrument_id"],
+                scheme=r["scheme"],
+                value=r["value"],
+                valid_from=r["valid_from"],
+                config=json.loads(r["config_json"]),
+            )
+            for r in rows
+        ]
+
+    def raw_bars(
+        self,
+        instrument_id: str,
+        *,
+        start: date | None = None,
+        end: date | None = None,
+        provider: str | None = None,
+    ) -> list[ResolvedBar]:
+        if start and end and start > end:
+            raise InvalidRangeError(f"start ({start}) > end ({end})")
+        inst = self.get_instrument(instrument_id)
+        s_iso = start.isoformat() if start is not None else None
+        e_iso = end.isoformat() if end is not None else None
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM eod_bars
+                WHERE instrument_id = ?
+                  AND (? IS NULL OR trade_date >= ?)
+                  AND (? IS NULL OR trade_date <= ?)
+                  AND (? IS NULL OR provider = ?)
+                ORDER BY trade_date, provider
+                """,
+                (instrument_id, s_iso, s_iso, e_iso, e_iso, provider, provider),
+            ).fetchall()
+        return [
+            ResolvedBar(
+                instrument_id=r["instrument_id"],
+                trade_date=date.fromisoformat(r["trade_date"]),
+                provider=r["provider"],
+                basis=r["basis"],
+                currency=inst.currency,
+                price_unit=inst.price_unit,
+                open=r["open"],
+                high=r["high"],
+                low=r["low"],
+                close=r["close"],
+                volume=r["volume"],
+                is_final=bool(r["is_final"]),
+                adjustment_mode="raw",
+            )
+            for r in rows
+        ]
+
+    def actions(
+        self,
+        instrument_id: str,
+        *,
+        kind: str | None = None,
+        provider: str | None = None,
+    ) -> list[CorporateAction]:
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM corporate_actions
+                WHERE instrument_id = ?
+                  AND (? IS NULL OR kind = ?)
+                  AND (? IS NULL OR provider = ?)
+                ORDER BY action_date, kind, provider
+                """,
+                (instrument_id, kind, kind, provider, provider),
+            ).fetchall()
+        return [
+            CorporateAction(
+                instrument_id=r["instrument_id"],
+                action_date=date.fromisoformat(r["action_date"]),
+                kind=r["kind"],
+                provider=r["provider"],
+                ratio_num=r["ratio_num"],
+                ratio_den=r["ratio_den"],
+                amount=r["amount"],
+                currency=r["currency"],
+                unit_basis=r["unit_basis"],
+                pay_date=date.fromisoformat(r["pay_date"]) if r["pay_date"] else None,
+                status=r["status"],
+            )
+            for r in rows
+        ]
+
+    def _pick_by_preference(self, by_provider: dict[str, Any], order: Sequence[str]) -> Any:
+        for prov in order:
+            if prov in by_provider:
+                return by_provider[prov]
+        return by_provider[sorted(by_provider)[0]]
+
+    def _resolve_actions(self, instrument_id: str, *, providers: Sequence[str] | None = None) -> list[CorporateAction]:
+        """Deduplicate corporate actions per `(action_date, kind)` using policy or caller preference."""
+        all_actions = self.actions(instrument_id)
+        if not all_actions:
+            return []
+        policy = self.source_policy("corporate_actions")
+        order = [*providers, *(p for p in policy if p not in providers)] if providers is not None else policy
+        grouped: dict[tuple[date, str], dict[str, CorporateAction]] = {}
+        for act in all_actions:
+            grouped.setdefault((act.action_date, act.kind), {})[act.provider] = act
+        return [self._pick_by_preference(grouped[key], order) for key in sorted(grouped)]
+
+    def series(
+        self,
+        instrument_id: str,
+        *,
+        start: date | None = None,
+        end: date | None = None,
+        providers: Sequence[str] | None = None,
+        adjustment: str = "split",
+    ) -> list[ResolvedBar]:
+        """Resolve canonical EOD bar series for `instrument_id` using policy or caller preference."""
+        raw = self.raw_bars(instrument_id, start=start, end=end)
+        if not raw:
+            return []
+        order = list(providers) if providers is not None else self.source_policy("bars")
+        if providers is not None:
+            allowed = set(order)
+            raw = [b for b in raw if b.provider in allowed]
+            if not raw:
+                return []
+
+        by_date: dict[date, dict[str, ResolvedBar]] = {}
+        for bar in raw:
+            by_date.setdefault(bar.trade_date, {})[bar.provider] = bar
+
+        resolved = [self._pick_by_preference(by_date[d], order) for d in sorted(by_date)]
+        inst_actions = self._resolve_actions(instrument_id, providers=providers)
+        return adjust_bars(resolved, inst_actions, adjustment=adjustment)
+
+    def latest(self, instrument_id: str, *, providers: Sequence[str] | None = None) -> ResolvedBar | None:
+        """Return the latest EOD bar for `instrument_id` without stitching historical adjustment bases."""
+        inst = self.get_instrument(instrument_id)
+        order = list(providers) if providers is not None else self.source_policy("bars")
+        allowed = set(order) if providers is not None else None
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM eod_bars
+                WHERE instrument_id = ?
+                ORDER BY trade_date DESC, provider ASC
+                """,
+                (instrument_id,),
+            ).fetchall()
+        filtered = [r for r in rows if allowed is None or r["provider"] in allowed]
+        if not filtered:
+            return None
+        latest_date = filtered[0]["trade_date"]
+        by_prov = {
+            r["provider"]: ResolvedBar(
+                instrument_id=r["instrument_id"],
+                trade_date=date.fromisoformat(r["trade_date"]),
+                provider=r["provider"],
+                basis=r["basis"],
+                currency=inst.currency,
+                price_unit=inst.price_unit,
+                open=r["open"],
+                high=r["high"],
+                low=r["low"],
+                close=r["close"],
+                volume=r["volume"],
+                is_final=bool(r["is_final"]),
+                adjustment_mode="latest",
+            )
+            for r in filtered
+            if r["trade_date"] == latest_date
+        }
+        return self._pick_by_preference(by_prov, order)
+
+    def points(
+        self,
+        series_id: str,
+        field: str,
+        *,
+        start: date | None = None,
+        end: date | None = None,
+        providers: Sequence[str] | None = None,
+    ) -> list[ResolvedPoint]:
+        """Resolve canonical dated scalar points for `(series_id, field)`."""
+        if start and end and start > end:
+            raise InvalidRangeError(f"start ({start}) > end ({end})")
+        s_iso = start.isoformat() if start is not None else None
+        e_iso = end.isoformat() if end is not None else None
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM eod_points
+                WHERE series_id = ? AND field = ?
+                  AND (? IS NULL OR trade_date >= ?)
+                  AND (? IS NULL OR trade_date <= ?)
+                ORDER BY trade_date, provider
+                """,
+                (series_id, field, s_iso, s_iso, e_iso, e_iso),
+            ).fetchall()
+        if not rows:
+            return []
+        order = list(providers) if providers is not None else self.source_policy(field)
+        allowed = set(order) if providers is not None else None
+        by_date: dict[date, dict[str, ResolvedPoint]] = {}
+        for r in rows:
+            if allowed is not None and r["provider"] not in allowed:
+                continue
+            d = date.fromisoformat(r["trade_date"])
+            by_date.setdefault(d, {})[r["provider"]] = ResolvedPoint(
+                series_id=r["series_id"],
+                trade_date=d,
+                provider=r["provider"],
+                field=r["field"],
+                value=r["value"],
+                is_final=bool(r["is_final"]),
+            )
+        return [self._pick_by_preference(by_date[d], order) for d in sorted(by_date)]
+
+    def fx_rate(
+        self,
+        base_ccy: str,
+        quote_ccy: str,
+        on: date,
+        *,
+        providers: Sequence[str] | None = None,
+        max_staleness_days: int = 7,
+    ) -> tuple[float, date, str] | None:
+        """Return `(units_of_quote_per_1_base, obs_date, provider)` checking direct and inverse pairs."""
+        staleness = _validate_staleness(max_staleness_days)
+        base = base_ccy.strip().upper()
+        quote = quote_ccy.strip().upper()
+        if base == quote:
+            return (1.0, on, "identity")
+        floor = on - timedelta(days=staleness)
+        direct = self.points(f"{base}/{quote}", "fx_rate", start=floor, end=on, providers=providers)
+        if direct:
+            pt = direct[-1]
+            return (pt.value, pt.trade_date, pt.provider)
+        inverse = self.points(f"{quote}/{base}", "fx_rate", start=floor, end=on, providers=providers)
+        if inverse:
+            pt = inverse[-1]
+            return (1.0 / pt.value, pt.trade_date, f"{pt.provider} (inverted)")
+        return None
+
+    def yield_curve(
+        self,
+        curve_id: str,
+        on: date,
+        *,
+        providers: Sequence[str] | None = None,
+        max_staleness_days: int = 7,
+    ) -> tuple[dict[str, float], date | None]:
+        """Return `({tenor: yield_decimal}, curve_date)` for all published tenors of `curve_id`."""
+        clean_curve = curve_id.strip()
+        if not clean_curve or ":" in clean_curve:
+            raise ValidationError(f"Invalid curve_id: {curve_id!r}")
+        staleness = _validate_staleness(max_staleness_days)
+        floor = on - timedelta(days=staleness)
+        prefix = f"{clean_curve}:"
+        like_pattern = _escape_like(prefix) + "%"
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                """
+                SELECT series_id, trade_date, provider, value
+                FROM eod_points
+                WHERE field = 'yield_pct'
+                  AND series_id LIKE ? ESCAPE '\\'
+                  AND trade_date >= ? AND trade_date <= ?
+                ORDER BY trade_date DESC, series_id
+                """,
+                (like_pattern, floor.isoformat(), on.isoformat()),
+            ).fetchall()
+        if not rows:
+            return ({}, None)
+        order = list(providers) if providers is not None else self.source_policy("yield_pct")
+        allowed = set(order) if providers is not None else None
+        filtered = [r for r in rows if allowed is None or r["provider"] in allowed]
+        if not filtered:
+            return ({}, None)
+        latest_date = max(date.fromisoformat(r["trade_date"]) for r in filtered)
+        by_tenor: dict[str, dict[str, float]] = {}
+        for r in filtered:
+            if date.fromisoformat(r["trade_date"]) != latest_date:
+                continue
+            tenor = r["series_id"][len(prefix) :]
+            by_tenor.setdefault(tenor, {})[r["provider"]] = float(r["value"])
+        curve = {tenor: self._pick_by_preference(provs, order) for tenor, provs in sorted(by_tenor.items())}
+        return (curve, latest_date)
+
+    def coverage(self, instrument_id: str, *, provider: str | None = None) -> dict[str, Any]:
+        """Summarize stored bar dates and providers for `instrument_id`."""
+        self.get_instrument(instrument_id)
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) AS n, MIN(trade_date) AS min_d, MAX(trade_date) AS max_d
+                FROM eod_bars
+                WHERE instrument_id = ?
+                  AND (? IS NULL OR provider = ?)
+                """,
+                (instrument_id, provider, provider),
+            ).fetchone()
+            provs = [
+                r["provider"]
+                for r in conn.execute(
+                    "SELECT DISTINCT provider FROM eod_bars WHERE instrument_id = ? ORDER BY provider",
+                    (instrument_id,),
+                ).fetchall()
+            ]
+        return {
+            "instrument_id": instrument_id,
+            "bars": int(row["n"]),
+            "min_date": row["min_d"],
+            "max_date": row["max_d"],
+            "providers": provs,
+        }
+
+    def summary(self) -> dict[str, Any]:
+        """Compact database-wide summary for CLI `inspect` and service health."""
+        with closing(self._connect()) as conn:
+            inst_n = int(conn.execute("SELECT COUNT(*) FROM instruments").fetchone()[0])
+            bar_row = conn.execute(
+                "SELECT COUNT(*) AS n, MIN(trade_date) AS min_d, MAX(trade_date) AS max_d FROM eod_bars"
+            ).fetchone()
+            pt_n = int(conn.execute("SELECT COUNT(*) FROM eod_points").fetchone()[0])
+            act_n = int(conn.execute("SELECT COUNT(*) FROM corporate_actions").fetchone()[0])
+            run_n = int(conn.execute("SELECT COUNT(*) FROM ingest_runs").fetchone()[0])
+            providers = [
+                r[0]
+                for r in conn.execute(
+                    """
+                    SELECT DISTINCT provider FROM eod_bars
+                    UNION SELECT DISTINCT provider FROM eod_points
+                    ORDER BY 1
+                    """
+                ).fetchall()
+            ]
+        return {
+            "instruments": inst_n,
+            "bars": int(bar_row["n"]),
+            "points": pt_n,
+            "corporate_actions": act_n,
+            "ingest_runs": run_n,
+            "min_bar_date": bar_row["min_d"],
+            "max_bar_date": bar_row["max_d"],
+            "providers": providers,
+        }

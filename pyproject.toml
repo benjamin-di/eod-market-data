@@ -1,13 +1,13 @@
 [project]
 name = "eod-market-data"
-version = "0.1.0"
-description = "Canonical EOD market-data CSV time-series store, exchange-calendar awareness, split-boundary guards, and pluggable multi-source price/FX/rate feeds"
+version = "0.2.1"
+description = "Zero-dependency EOD market-data SQLite foundation, official exchange & central-bank feeds, and MCP-ready QueryService"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [{ name = "benjamin-di" }]
 requires-python = ">=3.11"
-keywords = ["market-data", "finance", "eod", "fx", "exchange-calendars", "yfinance", "twelvedata", "treasury"]
+keywords = ["market-data", "finance", "eod", "sqlite", "fx", "bonds", "exchange-calendars", "mcp", "euronext", "lse"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
@@ -20,11 +20,30 @@ classifiers = [
     "Programming Language :: Python :: 3.13",
     "Topic :: Office/Business :: Financial :: Investment",
 ]
-dependencies = [
+dependencies = []
+
+[project.optional-dependencies]
+yfinance = [
+    "pandas>=2.2,<3.1",
+    "yfinance>=0.2.50,<2",
+]
+calendars = [
+    "exchange-calendars>=4.5,<5",
+    "pandas>=2.2,<3.1",
+]
+pandas = [
+    "pandas>=2.2,<3.1",
+]
+yaml = [
+    "PyYAML>=6,<7",
+]
+mcp = [
+    "mcp>=1.0",
+]
+all = [
     "exchange-calendars>=4.5,<5",
     "pandas>=2.2,<3.1",
     "PyYAML>=6,<7",
-    "requests>=2.32,<3",
     "yfinance>=0.2.50,<2",
 ]
 
@@ -37,8 +56,13 @@ Issues = "https://github.com/benjamin-di/eod-market-data/issues"
 
 [dependency-groups]
 dev = [
+    "exchange-calendars>=4.5,<5",
+    "pandas>=2.2,<3.1",
     "pytest>=8",
+    "PyYAML>=6,<7",
+    "requests>=2.32,<3",
     "ruff>=0.14",
+    "yfinance>=0.2.50,<2",
 ]
 
 [build-system]

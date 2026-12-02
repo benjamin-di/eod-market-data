@@ -1,29 +1,95 @@
-"""Canonical EOD market-data CSV store, exchange calendars, split guards, and providers."""
+"""Zero-dependency EOD market-data SQLite foundation, official exchange feeds, and MCP-ready QueryService."""
 
-from . import calendar, fx_backfill, providers, splits, store, universe
-from .providers.base import GapFillProvider, ProviderRegistry
-from .store import HISTORY_COLS, read_history_df, series_columns, series_matrix, upsert_series, write_history_df
-from .universe import Security, UniverseConfig, load_universe
+from __future__ import annotations
 
-__version__ = "0.1.0"
+from typing import Any
+
+from .actions import adjust_bars, split_divisors
+from .db import MarketDB
+from .models import (
+    ADJUSTMENT_BASES,
+    POINT_FIELDS,
+    PRICE_UNITS,
+    Bar,
+    BasisMismatchError,
+    Batch,
+    CorporateAction,
+    Identifier,
+    IngestResult,
+    Instrument,
+    InstrumentNotFoundError,
+    InvalidRangeError,
+    MarketDataError,
+    Point,
+    ProviderError,
+    ProviderRateLimitError,
+    ProviderSchemaError,
+    ProviderUnavailableError,
+    ReplaceWindow,
+    ResolvedBar,
+    ResolvedPoint,
+    SnapshotError,
+    ValidationError,
+)
+from .read import ReadStore
+
+__version__ = "0.2.1"
 
 __all__ = [
-    "HISTORY_COLS",
-    "GapFillProvider",
-    "ProviderRegistry",
-    "Security",
-    "UniverseConfig",
+    "ADJUSTMENT_BASES",
+    "POINT_FIELDS",
+    "PRICE_UNITS",
+    "Bar",
+    "BasisMismatchError",
+    "Batch",
+    "CorporateAction",
+    "Identifier",
+    "IngestResult",
+    "Instrument",
+    "InstrumentNotFoundError",
+    "InvalidRangeError",
+    "MarketDB",
+    "MarketDataError",
+    "Point",
+    "ProviderError",
+    "ProviderRateLimitError",
+    "ProviderSchemaError",
+    "ProviderUnavailableError",
+    "ReadStore",
+    "ReplaceWindow",
+    "ResolvedBar",
+    "ResolvedPoint",
+    "SnapshotError",
+    "ValidationError",
     "__version__",
-    "calendar",
-    "fx_backfill",
-    "load_universe",
-    "providers",
-    "read_history_df",
-    "series_columns",
-    "series_matrix",
-    "splits",
-    "store",
-    "universe",
-    "upsert_series",
-    "write_history_df",
+    "adjust_bars",
+    "split_divisors",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    """Lazy-load optional or legacy v0.1 submodules without pulling third-party deps into core."""
+    if name in {"calendar", "fx_backfill", "providers", "splits", "store", "universe"}:
+        import importlib
+
+        return importlib.import_module(f"{__name__}.{name}")
+    if name in {
+        "HISTORY_COLS",
+        "read_history_df",
+        "series_columns",
+        "series_matrix",
+        "upsert_series",
+        "write_history_df",
+    }:
+        from . import store
+
+        return getattr(store, name)
+    if name in {"Security", "UniverseConfig", "load_universe"}:
+        from . import universe
+
+        return getattr(universe, name)
+    if name in {"GapFillProvider", "ProviderRegistry"}:
+        from .providers import base
+
+        return getattr(base, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

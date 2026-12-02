@@ -1,0 +1,143 @@
+"""Data-quality and cross-provider reconciliation checks over ReadStore (stdlib only)."""
+
+from __future__ import annotations
+
+from datetime import UTC, date, datetime, timedelta
+from itertools import pairwise
+from typing import Any
+
+from .models import BasisMismatchError
+from .read import ReadStore
+
+
+def _default_expected_session(today: date) -> date:
+    d = today - timedelta(days=1)
+    while d.weekday() >= 5:
+        d -= timedelta(days=1)
+    return d
+
+
+def check_db(
+    store: ReadStore,
+    *,
+    calendar: Any | None = None,
+    as_of: date | None = None,
+    jump_threshold: float = 0.25,
+    divergence_threshold: float = 0.01,
+    base_currency: str | None = None,
+) -> dict[str, Any]:
+    """Audit stored market data for cross-provider divergence, jumps, staleness, and FX gaps."""
+    today = as_of or datetime.now(UTC).date()
+    findings: list[dict[str, Any]] = []
+    instruments = store.list_instruments()
+
+    for inst in instruments:
+        raw = store.raw_bars(inst.instrument_id)
+        if not raw:
+            findings.append(
+                {
+                    "kind": "empty_instrument",
+                    "severity": "warn",
+                    "instrument_id": inst.instrument_id,
+                    "detail": "No EOD bars stored",
+                }
+            )
+            continue
+
+        # 1. Cross-provider close reconciliation on overlapping dates (same basis)
+        by_date: dict[date, list[Any]] = {}
+        for b in raw:
+            by_date.setdefault(b.trade_date, []).append(b)
+        for d, bars in sorted(by_date.items()):
+            if len(bars) < 2:
+                continue
+            by_basis: dict[str, list[Any]] = {}
+            for b in bars:
+                by_basis.setdefault(b.basis, []).append(b)
+            for basis, group in by_basis.items():
+                if len(group) < 2:
+                    continue
+                ref = group[0]
+                for other in group[1:]:
+                    diff_pct = abs(other.close - ref.close) / ref.close
+                    if diff_pct > divergence_threshold:
+                        findings.append(
+                            {
+                                "kind": "provider_divergence",
+                                "severity": "error",
+                                "instrument_id": inst.instrument_id,
+                                "date": d.isoformat(),
+                                "basis": basis,
+                                "providers": [ref.provider, other.provider],
+                                "closes": [ref.close, other.close],
+                                "diff_pct": round(diff_pct, 6),
+                            }
+                        )
+
+        # 2. Staleness check against venue calendar (or weekday fallback)
+        latest_date = max(b.trade_date for b in raw)
+        if calendar is not None and inst.mic:
+            expected = calendar.expected_session(inst.mic, today)
+        else:
+            expected = _default_expected_session(today)
+        if latest_date < expected:
+            findings.append(
+                {
+                    "kind": "stale_series",
+                    "severity": "warn",
+                    "instrument_id": inst.instrument_id,
+                    "latest_date": latest_date.isoformat(),
+                    "expected_date": expected.isoformat(),
+                    "mic": inst.mic,
+                }
+            )
+
+        # 3. Single-day jump guard per provider (avoids false basis-mixing errors)
+        providers = sorted({b.provider for b in raw})
+        for prov in providers:
+            try:
+                series = store.series(inst.instrument_id, providers=[prov], adjustment="split")
+            except BasisMismatchError:
+                continue
+            for prev, curr in pairwise(series):
+                move = abs(curr.close - prev.close) / prev.close
+                if move > jump_threshold:
+                    findings.append(
+                        {
+                            "kind": "large_price_jump",
+                            "severity": "warn",
+                            "instrument_id": inst.instrument_id,
+                            "provider": prov,
+                            "prev_date": prev.trade_date.isoformat(),
+                            "date": curr.trade_date.isoformat(),
+                            "prev_close": prev.close,
+                            "close": curr.close,
+                            "move_pct": round(move, 6),
+                        }
+                    )
+
+        # 4. Optional FX coverage check for non-base currencies
+        if base_currency and inst.currency and inst.currency != base_currency.upper():
+            fx = store.fx_rate(base_currency.upper(), inst.currency, latest_date)
+            if fx is None:
+                findings.append(
+                    {
+                        "kind": "missing_fx",
+                        "severity": "warn",
+                        "instrument_id": inst.instrument_id,
+                        "currency": inst.currency,
+                        "base_currency": base_currency.upper(),
+                        "date": latest_date.isoformat(),
+                    }
+                )
+
+    errors = sum(1 for f in findings if f["severity"] == "error")
+    warnings = sum(1 for f in findings if f["severity"] == "warn")
+    return {
+        "ok": errors == 0,
+        "as_of": today.isoformat(),
+        "instruments_checked": len(instruments),
+        "errors": errors,
+        "warnings": warnings,
+        "findings": findings,
+    }

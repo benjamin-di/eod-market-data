@@ -331,19 +331,5 @@ class BackfillAndCLITests(unittest.TestCase):
             # CLI error path returns non-zero cleanly
             err = io.StringIO()
             with patch("sys.stderr", err):
-                rc_err = cli.main(
-                    [
-                        "backfill-fx",
-                        "--source",
-                        str(src),
-                        "--out",
-                        str(out),
-                        "--currency",
-                        "JPY",
-                        "--start",
-                        "2026-09-18",
-                        "--end",
-                        "2026-09-17",
-                    ]
-                )
+                rc_err = cli.main(["inspect", "--store", str(root / "missing.sqlite3")])
             self.assertEqual(rc_err, 1)

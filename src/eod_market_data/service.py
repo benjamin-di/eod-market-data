@@ -1,0 +1,277 @@
+"""Pure JSON-safe QueryService over ReadStore (stdlib only; ready for CLI, HTTP, and MCP)."""
+
+from __future__ import annotations
+
+import base64
+import json
+import math
+from collections.abc import Callable, Sequence
+from datetime import date
+from typing import Any
+
+from .models import (
+    InvalidRangeError,
+    MarketDataError,
+    ValidationError,
+)
+from .read import ReadStore
+
+MAX_POINTS = 1000
+DEFAULT_LIMIT = 500
+
+
+def _encode_cursor(offset: int) -> str:
+    return base64.urlsafe_b64encode(json.dumps({"o": offset}).encode("ascii")).decode("ascii")
+
+
+def _decode_cursor(cursor: str | None) -> int:
+    if not cursor:
+        return 0
+    try:
+        data = json.loads(base64.urlsafe_b64decode(cursor.encode("ascii")).decode("ascii"))
+        offset = int(data["o"])
+        if offset < 0:
+            raise ValueError("negative offset")
+        return offset
+    except Exception as exc:
+        raise ValidationError(f"Invalid pagination cursor: {cursor!r}") from exc
+
+
+def _clean_num(val: float | None) -> float | None:
+    if val is None:
+        return None
+    if not math.isfinite(val):
+        raise ValidationError(f"Non-finite numeric value in response: {val!r}")
+    return float(val)
+
+
+def _clamp_limit(limit: int, *, maximum: int = MAX_POINTS) -> int:
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+        raise ValidationError(f"limit must be a positive integer, got {limit!r}")
+    return min(limit, maximum)
+
+
+def _parse_opt_date(raw: date | str | None, name: str) -> date | None:
+    if raw is None:
+        return None
+    if isinstance(raw, date) and not hasattr(raw, "hour"):
+        return raw
+    if isinstance(raw, str):
+        try:
+            return date.fromisoformat(raw)
+        except ValueError as exc:
+            raise InvalidRangeError(f"{name} must be YYYY-MM-DD: {raw!r}") from exc
+    raise InvalidRangeError(f"{name} must be a date or ISO date string")
+
+
+class QueryService:
+    """Bounded, JSON-safe read facade over `ReadStore` with closed typed error envelopes."""
+
+    def __init__(self, store: ReadStore, *, max_points: int = MAX_POINTS) -> None:
+        self.store = store
+        self.max_points = max_points
+
+    def inspect(self) -> dict[str, Any]:
+        return self.store.summary()
+
+    def list_instruments(
+        self,
+        *,
+        kind: str | None = None,
+        limit: int = 100,
+        cursor: str | None = None,
+    ) -> dict[str, Any]:
+        lim = _clamp_limit(limit, maximum=self.max_points)
+        offset = _decode_cursor(cursor)
+        items = self.store.list_instruments(kind=kind)
+        page = items[offset : offset + lim]
+        next_cursor = _encode_cursor(offset + lim) if offset + lim < len(items) else None
+        return {
+            "total": len(items),
+            "instruments": [
+                {
+                    "instrument_id": i.instrument_id,
+                    "kind": i.kind,
+                    "price_unit": i.price_unit,
+                    "currency": i.currency,
+                    "mic": i.mic,
+                    "name": i.name,
+                }
+                for i in page
+            ],
+            "next_cursor": next_cursor,
+        }
+
+    def get_series(
+        self,
+        instrument_id: str,
+        *,
+        start: date | str | None = None,
+        end: date | str | None = None,
+        providers: Sequence[str] | None = None,
+        adjustment: str = "split",
+        limit: int = DEFAULT_LIMIT,
+        cursor: str | None = None,
+    ) -> dict[str, Any]:
+        lim = _clamp_limit(limit, maximum=self.max_points)
+        offset = _decode_cursor(cursor)
+        s = _parse_opt_date(start, "start")
+        e = _parse_opt_date(end, "end")
+        inst = self.store.get_instrument(instrument_id)
+        bars = self.store.series(instrument_id, start=s, end=e, providers=providers, adjustment=adjustment)
+        page = bars[offset : offset + lim]
+        next_cursor = _encode_cursor(offset + lim) if offset + lim < len(bars) else None
+        return {
+            "instrument_id": inst.instrument_id,
+            "currency": inst.currency,
+            "price_unit": inst.price_unit,
+            "adjustment": adjustment,
+            "freshness": bars[-1].trade_date.isoformat() if bars else None,
+            "total": len(bars),
+            "bars": [
+                {
+                    "date": b.trade_date.isoformat(),
+                    "provider": b.provider,
+                    "basis": b.basis,
+                    "open": _clean_num(b.open),
+                    "high": _clean_num(b.high),
+                    "low": _clean_num(b.low),
+                    "close": _clean_num(b.close),
+                    "volume": _clean_num(b.volume),
+                    "is_final": b.is_final,
+                }
+                for b in page
+            ],
+            "next_cursor": next_cursor,
+        }
+
+    def get_latest(
+        self,
+        instrument_id: str,
+        *,
+        providers: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        inst = self.store.get_instrument(instrument_id)
+        bar = self.store.latest(instrument_id, providers=providers)
+        return {
+            "instrument_id": inst.instrument_id,
+            "currency": inst.currency,
+            "price_unit": inst.price_unit,
+            "adjustment": "split",
+            "freshness": bar.trade_date.isoformat() if bar else None,
+            "bar": (
+                {
+                    "date": bar.trade_date.isoformat(),
+                    "provider": bar.provider,
+                    "basis": bar.basis,
+                    "open": _clean_num(bar.open),
+                    "high": _clean_num(bar.high),
+                    "low": _clean_num(bar.low),
+                    "close": _clean_num(bar.close),
+                    "volume": _clean_num(bar.volume),
+                    "is_final": bar.is_final,
+                }
+                if bar
+                else None
+            ),
+        }
+
+    def get_points(
+        self,
+        series_id: str,
+        field: str,
+        *,
+        start: date | str | None = None,
+        end: date | str | None = None,
+        providers: Sequence[str] | None = None,
+        limit: int = DEFAULT_LIMIT,
+        cursor: str | None = None,
+    ) -> dict[str, Any]:
+        lim = _clamp_limit(limit, maximum=self.max_points)
+        offset = _decode_cursor(cursor)
+        s = _parse_opt_date(start, "start")
+        e = _parse_opt_date(end, "end")
+        pts = self.store.points(series_id, field, start=s, end=e, providers=providers)
+        page = pts[offset : offset + lim]
+        next_cursor = _encode_cursor(offset + lim) if offset + lim < len(pts) else None
+        return {
+            "series_id": series_id,
+            "field": field,
+            "freshness": pts[-1].trade_date.isoformat() if pts else None,
+            "total": len(pts),
+            "points": [
+                {
+                    "date": p.trade_date.isoformat(),
+                    "provider": p.provider,
+                    "value": _clean_num(p.value),
+                    "is_final": p.is_final,
+                }
+                for p in page
+            ],
+            "next_cursor": next_cursor,
+        }
+
+    def get_fx_rate(
+        self,
+        base_ccy: str,
+        quote_ccy: str,
+        on: date | str,
+        *,
+        providers: Sequence[str] | None = None,
+        max_staleness_days: int = 7,
+    ) -> dict[str, Any]:
+        d = _parse_opt_date(on, "on")
+        if d is None:
+            raise InvalidRangeError("on date is required")
+        found = self.store.fx_rate(base_ccy, quote_ccy, d, providers=providers, max_staleness_days=max_staleness_days)
+        if found is None:
+            return {
+                "base_ccy": base_ccy.upper(),
+                "quote_ccy": quote_ccy.upper(),
+                "requested_date": d.isoformat(),
+                "rate": None,
+                "obs_date": None,
+                "provider": None,
+            }
+        rate, obs_date, prov = found
+        return {
+            "base_ccy": base_ccy.upper(),
+            "quote_ccy": quote_ccy.upper(),
+            "requested_date": d.isoformat(),
+            "rate": _clean_num(rate),
+            "obs_date": obs_date.isoformat(),
+            "provider": prov,
+        }
+
+    def get_yield_curve(
+        self,
+        curve_id: str,
+        on: date | str,
+        *,
+        providers: Sequence[str] | None = None,
+        max_staleness_days: int = 7,
+    ) -> dict[str, Any]:
+        d = _parse_opt_date(on, "on")
+        if d is None:
+            raise InvalidRangeError("on date is required")
+        curve, cdate = self.store.yield_curve(curve_id, d, providers=providers, max_staleness_days=max_staleness_days)
+        return {
+            "curve_id": curve_id,
+            "requested_date": d.isoformat(),
+            "curve_date": cdate.isoformat() if cdate else None,
+            "unit": "yield_pct",
+            "tenors": {k: _clean_num(v) for k, v in curve.items()},
+        }
+
+    def get_coverage(self, instrument_id: str, *, provider: str | None = None) -> dict[str, Any]:
+        return self.store.coverage(instrument_id, provider=provider)
+
+
+def execute_safe(fn: Callable[..., dict[str, Any]], *args: Any, **kwargs: Any) -> dict[str, Any]:
+    """Run a QueryService method inside a closed JSON error envelope."""
+    try:
+        return {"ok": True, "data": fn(*args, **kwargs)}
+    except MarketDataError as exc:
+        return {"ok": False, "error": {"code": exc.code, "message": str(exc)}}
+    except Exception as exc:
+        return {"ok": False, "error": {"code": "internal_error", "message": f"Unexpected {type(exc).__name__}"}}

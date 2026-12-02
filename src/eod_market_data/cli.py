@@ -1,90 +1,250 @@
-"""Command-line interface for eod-market-data."""
+"""Unified zero-dependency CLI for eod-market-data (init/sync/check/inspect/export/import/snapshot)."""
 
 from __future__ import annotations
 
 import argparse
 import json
 import sys
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
-from . import calendar, fx_backfill, store
-from .providers import treasury, twelvedata
+from .calendars import default_calendar
+from .config import load_config
+from .db import MarketDB
+from .exporters import export_csv, export_json
+from .legacy_csv import export_legacy_csv, import_legacy_csv
+from .models import Batch, MarketDataError
+from .quality import check_db
+from .read import ReadStore
+from .sources import (
+    CentralBankFxSource,
+    EuronextSource,
+    HkexSource,
+    LseSource,
+    NasdaqSource,
+    TreasurySource,
+    TwelveDataFxSource,
+    plan_tasks,
+)
+
+
+def _builtin_source(name: str, calendar: Any) -> Any:
+    if name == "lse":
+        return LseSource(calendar=calendar)
+    if name == "euronext":
+        return EuronextSource(calendar=calendar)
+    if name == "hkex":
+        return HkexSource(calendar=calendar)
+    if name == "nasdaq":
+        return NasdaqSource(calendar=calendar)
+    if name == "treasury":
+        return TreasurySource()
+    if name == "twelvedata":
+        return TwelveDataFxSource()
+    if name == "ecb":
+        return CentralBankFxSource()
+    if name == "yfinance":
+        from .sources.yfinance import YFinanceSource
+
+        return YFinanceSource(calendar=calendar)
+    raise MarketDataError(f"Unknown built-in source: {name!r}", code="unknown_source")
+
+
+def _cmd_init(args: argparse.Namespace) -> int:
+    db = MarketDB(args.db)
+    if args.config:
+        cfg = load_config(args.config)
+        for scope, provs in cfg.source_policies.items():
+            db.set_source_policy(scope, provs)
+        res = db.ingest(Batch(source="init", instruments=cfg.instruments, identifiers=cfg.identifiers))
+        print(
+            json.dumps(
+                {
+                    "db": str(db.path),
+                    "instruments": res.instruments_upserted,
+                    "identifiers": res.identifiers_upserted,
+                    "policies": sorted(cfg.source_policies),
+                },
+                indent=2,
+            )
+        )
+    else:
+        print(json.dumps({"db": str(db.path), "initialized": True}, indent=2))
+    return 0
 
 
 def _cmd_inspect(args: argparse.Namespace) -> int:
-    df = store.read_history_df(args.store)
-    if not len(df):
-        print(json.dumps({"rows": 0, "series": 0, "min_date": None, "max_date": None}, indent=2))
+    target = Path(args.store)
+    if target.suffix.lower() == ".csv":
+        from . import store as legacy_store
+
+        df = legacy_store.read_history_df(target)
+        if not len(df):
+            print(json.dumps({"rows": 0, "series": 0, "min_date": None, "max_date": None}, indent=2))
+            return 0
+        summary = {
+            "rows": len(df),
+            "series": int(df["Bloomberg"].nunique()),
+            "asset_classes": sorted(df["Asset class"].dropna().astype(str).unique().tolist()),
+            "min_date": str(df["Date"].min()),
+            "max_date": str(df["Date"].max()),
+        }
+        print(json.dumps(summary, indent=2))
         return 0
-    summary = {
-        "rows": len(df),
-        "series": int(df["Bloomberg"].nunique()),
-        "asset_classes": sorted(df["Asset class"].dropna().astype(str).unique().tolist()),
-        "min_date": str(df["Date"].min()),
-        "max_date": str(df["Date"].max()),
-    }
-    print(json.dumps(summary, indent=2))
+    ro = ReadStore.open_snapshot(target) if args.snapshot else ReadStore.open(target)
+    print(json.dumps(ro.summary(), indent=2))
     return 0
 
 
-def _cmd_treasury(args: argparse.Namespace) -> int:
-    asof = date.fromisoformat(args.as_of) if args.as_of else None
-    curve, curve_date = treasury.treasury_by_label(asof)
-    print(json.dumps({"date": str(curve_date), "yields": curve}, indent=2))
+def _cmd_sync(args: argparse.Namespace) -> int:
+    cfg = load_config(args.config)
+    db = MarketDB(args.db)
+    for scope, provs in cfg.source_policies.items():
+        db.set_source_policy(scope, provs)
+    db.ingest(Batch(source="sync-meta", instruments=cfg.instruments, identifiers=cfg.identifiers))
+
+    cal = default_calendar()
+    now_utc = datetime.now(UTC)
+    end_d = date.fromisoformat(args.end) if args.end else now_utc.date()
+    start_d = date.fromisoformat(args.start) if args.start else (end_d - timedelta(days=args.lookback_days))
+    selected = set(args.source) if args.source else set(cfg.targets_by_source)
+    ro = ReadStore.open(args.db)
+
+    report: dict[str, Any] = {"db": str(db.path), "start": start_d.isoformat(), "end": end_d.isoformat(), "sources": {}}
+    for src_name in sorted(selected):
+        targets = cfg.targets_by_source.get(src_name, ())
+        if not targets:
+            continue
+        source = _builtin_source(src_name, cal)
+        tasks = plan_tasks(source, targets, start=start_d, end=end_d, store=ro, calendar=cal, now=now_utc)
+        bars_n = 0
+        points_n = 0
+        for task in tasks:
+            if args.dry_run:
+                continue
+            batch = source.fetch(task)
+            res = db.ingest(batch)
+            bars_n += res.bars_upserted
+            points_n += res.points_upserted
+        report["sources"][src_name] = {
+            "tasks": len(tasks),
+            "bars_upserted": bars_n,
+            "points_upserted": points_n,
+            "dry_run": args.dry_run,
+        }
+    print(json.dumps(report, indent=2))
     return 0
 
 
-def _cmd_gold_spot(args: argparse.Namespace) -> int:
-    now = datetime.now(UTC)
-    asof = date.fromisoformat(args.as_of) if args.as_of else calendar.completed_reporting_day(now)
-    rows = twelvedata.gold_spot_rows(asof, now)
-    if args.store:
-        total = store.upsert_series(rows, args.store)
-        print(json.dumps({"written_rows": len(rows), "store_rows": total}, indent=2))
-    else:
-        print(json.dumps([{"Date": str(r["Date"]), "Close local": r["Close local"]} for r in rows], indent=2))
-    return 0
-
-
-def _cmd_backfill_fx(args: argparse.Namespace) -> int:
-    audit = fx_backfill.prepare(
-        args.source,
-        args.currency,
-        date.fromisoformat(args.start),
-        date.fromisoformat(args.end),
-        args.out,
+def _cmd_check(args: argparse.Namespace) -> int:
+    ro = ReadStore.open_snapshot(args.db) if args.snapshot else ReadStore.open(args.db)
+    as_of = date.fromisoformat(args.as_of) if args.as_of else None
+    cal = default_calendar()
+    report = check_db(
+        ro,
+        calendar=cal,
+        as_of=as_of,
+        jump_threshold=args.jump_threshold,
+        divergence_threshold=args.divergence_threshold,
         base_currency=args.base_currency,
     )
-    print(json.dumps({"added_rows": audit["added_rows"], "candidate": audit["candidate"]}, indent=2))
+    print(json.dumps(report, indent=2))
+    return 0 if report["ok"] else 2
+
+
+def _cmd_export(args: argparse.Namespace) -> int:
+    ro = ReadStore.open_snapshot(args.db) if args.snapshot else ReadStore.open(args.db)
+    fmt = args.format or (Path(args.out).suffix.lstrip(".").lower() or "csv")
+    if fmt == "legacy-csv":
+        n = export_legacy_csv(ro, args.out, base_currency=args.base_currency)
+    elif fmt == "json":
+        n = export_json(ro, args.out, adjustment=args.adjustment)
+    else:
+        n = export_csv(ro, args.out, adjustment=args.adjustment)
+    print(json.dumps({"exported_rows": n, "format": fmt, "out": str(args.out)}, indent=2))
+    return 0
+
+
+def _cmd_import(args: argparse.Namespace) -> int:
+    db = MarketDB(args.db)
+    res = import_legacy_csv(db, args.source)
+    print(
+        json.dumps(
+            {
+                "run_id": res.run_id,
+                "instruments": res.instruments_upserted,
+                "bars": res.bars_upserted,
+                "points": res.points_upserted,
+                "actions": res.actions_upserted,
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
+def _cmd_snapshot(args: argparse.Namespace) -> int:
+    db = MarketDB(args.db)
+    snap = db.export_snapshot(args.out, overwrite=args.overwrite)
+    print(json.dumps({"snapshot": str(snap)}, indent=2))
     return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="eod-data", description="Canonical EOD market-data CLI.")
+    parser = argparse.ArgumentParser(prog="eod-data", description="Zero-dependency EOD market-data CLI.")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_ins = sub.add_parser("inspect", help="Summarize rows, series, and date range in a CSV store.")
-    p_ins.add_argument("--store", type=Path, required=True, help="Path to market-data-history.csv.")
+    p_init = sub.add_parser("init", help="Initialize a SQLite MarketDB (optionally from JSON/YAML config).")
+    p_init.add_argument("--db", type=Path, required=True, help="Target SQLite database path.")
+    p_init.add_argument("--config", type=Path, default=None, help="Optional JSON or YAML config path.")
+    p_init.set_defaults(func=_cmd_init)
+
+    p_ins = sub.add_parser("inspect", help="Summarize a SQLite MarketDB or legacy CSV store.")
+    p_ins.add_argument("--store", type=Path, required=True, help="Path to SQLite DB or legacy CSV.")
+    p_ins.add_argument("--snapshot", action="store_true", help="Open SQLite store as immutable snapshot.")
     p_ins.set_defaults(func=_cmd_inspect)
 
-    p_tr = sub.add_parser("treasury", help="Fetch the latest US Treasury daily par-yield curve.")
-    p_tr.add_argument("--as-of", default=None, help="Upper date bound YYYY-MM-DD.")
-    p_tr.set_defaults(func=_cmd_treasury)
+    p_sync = sub.add_parser("sync", help="Plan and ingest missing EOD sessions from configured sources.")
+    p_sync.add_argument("--db", type=Path, required=True, help="SQLite MarketDB path.")
+    p_sync.add_argument("--config", type=Path, required=True, help="JSON or YAML sync config.")
+    p_sync.add_argument("--source", action="append", default=[], help="Limit to specific source(s).")
+    p_sync.add_argument("--start", default=None, help="Start date YYYY-MM-DD.")
+    p_sync.add_argument("--end", default=None, help="End date YYYY-MM-DD.")
+    p_sync.add_argument("--lookback-days", type=int, default=30, help="Default lookback window if --start omitted.")
+    p_sync.add_argument("--dry-run", action="store_true", help="Plan tasks without fetching or writing.")
+    p_sync.set_defaults(func=_cmd_sync)
 
-    p_gold = sub.add_parser("gold-spot", help="Fetch 17:00 America/New_York XAU/USD spot closes (Twelve Data).")
-    p_gold.add_argument("--store", type=Path, default=None, help="Optional CSV store path to upsert into.")
-    p_gold.add_argument("--as-of", default=None, help="Reporting date YYYY-MM-DD.")
-    p_gold.set_defaults(func=_cmd_gold_spot)
+    p_chk = sub.add_parser("check", help="Run cross-provider reconciliation, jump, staleness, and FX checks.")
+    p_chk.add_argument("--db", type=Path, required=True, help="SQLite MarketDB path.")
+    p_chk.add_argument("--snapshot", action="store_true", help="Open as immutable snapshot.")
+    p_chk.add_argument("--as-of", default=None, help="Reference date YYYY-MM-DD.")
+    p_chk.add_argument("--jump-threshold", type=float, default=0.25, help="Single-day move warning threshold.")
+    p_chk.add_argument(
+        "--divergence-threshold", type=float, default=0.01, help="Cross-provider divergence error threshold."
+    )
+    p_chk.add_argument("--base-currency", default=None, help="Optional base currency for FX coverage check.")
+    p_chk.set_defaults(func=_cmd_check)
 
-    p_fx = sub.add_parser("backfill-fx", help="Prepare an append-only FX backfill CSV.")
-    p_fx.add_argument("--source", type=Path, required=True, help="Existing market-data-history.csv.")
-    p_fx.add_argument("--out", type=Path, required=True, help="New candidate CSV output path.")
-    p_fx.add_argument("--currency", action="append", required=True, help="Non-base ISO currency code (repeatable).")
-    p_fx.add_argument("--start", required=True, help="Start date YYYY-MM-DD.")
-    p_fx.add_argument("--end", required=True, help="End date YYYY-MM-DD.")
-    p_fx.add_argument("--base-currency", default="EUR", help="Base currency code (default: EUR).")
-    p_fx.set_defaults(func=_cmd_backfill_fx)
+    p_exp = sub.add_parser("export", help="Export resolved bars to CSV, JSON, or legacy 13-col CSV.")
+    p_exp.add_argument("--db", type=Path, required=True, help="SQLite MarketDB path.")
+    p_exp.add_argument("--out", type=Path, required=True, help="Output file path.")
+    p_exp.add_argument("--format", choices=["csv", "json", "legacy-csv"], default=None)
+    p_exp.add_argument("--adjustment", choices=["split", "total_return", "as_traded"], default="split")
+    p_exp.add_argument("--base-currency", default="EUR", help="Base currency for legacy-csv export.")
+    p_exp.add_argument("--snapshot", action="store_true", help="Open as immutable snapshot.")
+    p_exp.set_defaults(func=_cmd_export)
+
+    p_imp = sub.add_parser("import", help="Import a legacy 13-column CSV into SQLite MarketDB.")
+    p_imp.add_argument("--db", type=Path, required=True, help="SQLite MarketDB path.")
+    p_imp.add_argument("--source", type=Path, required=True, help="Legacy CSV path.")
+    p_imp.set_defaults(func=_cmd_import)
+
+    p_snap = sub.add_parser("snapshot", help="Export a self-contained immutable-safe SQLite snapshot (VACUUM INTO).")
+    p_snap.add_argument("--db", type=Path, required=True, help="Live SQLite MarketDB path.")
+    p_snap.add_argument("--out", type=Path, required=True, help="Snapshot output path.")
+    p_snap.add_argument("--overwrite", action="store_true", help="Overwrite existing snapshot file.")
+    p_snap.set_defaults(func=_cmd_snapshot)
 
     return parser
 
