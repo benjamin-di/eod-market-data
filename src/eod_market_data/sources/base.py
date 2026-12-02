@@ -75,6 +75,8 @@ ALLOWED_EGRESS_HOSTS: frozenset[str] = frozenset(
         "www.worldbank.org",
         "thedocs.worldbank.org",
         "api.openfigi.com",
+        "api.live.deutsche-boerse.com",
+        "live.deutsche-boerse.com",
     }
 )
 

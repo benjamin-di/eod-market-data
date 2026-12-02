@@ -1,6 +1,6 @@
 [project]
 name = "eod-market-data"
-version = "0.8.1"
+version = "0.9.0"
 description = "Zero-dependency EOD market-data SQLite foundation, official exchange & central-bank feeds, and MCP-ready QueryService"
 readme = "README.md"
 license = "MIT"
@@ -40,6 +40,9 @@ yaml = [
 centralbank = [
     "centralbank-data>=0.8.1,<1",
 ]
+frankfurt = [
+    "websockets>=13,<18",
+]
 mcp = [
     "fastmcp>=2.10,<5",
     "uvicorn>=0.30,<1",
@@ -49,6 +52,7 @@ all = [
     "exchange-calendars>=4.5,<5",
     "pandas>=2.2,<3.1",
     "PyYAML>=6,<7",
+    "websockets>=13,<18",
     "yfinance>=0.2.50,<2",
 ]
 
@@ -71,6 +75,7 @@ dev = [
     "requests>=2.32,<3",
     "ruff>=0.14",
     "uvicorn>=0.30",
+    "websockets>=13,<18",
     "yfinance>=0.2.50,<2",
 ]
 

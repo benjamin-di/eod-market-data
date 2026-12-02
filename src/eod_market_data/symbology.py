@@ -37,6 +37,9 @@ BLOOMBERG_EXCH_TO_MIC: dict[str, tuple[str, str]] = {
     "IB": ("XBOM", "bse_cm"),
     "BZ": ("BVMF", "b3"),
     "TT": ("XTAI", "twse"),
+    "GY": ("XETR", "boerse_frankfurt"),
+    "GR": ("XETR", "boerse_frankfurt"),
+    "GF": ("XFRA", "boerse_frankfurt"),
 }
 
 # Friendly descriptions for point-series prefixes in local search.
@@ -617,9 +620,23 @@ def _resolve_openfigi_isin(isin: str, *, post_json=_post_json, get_bytes=http_ge
             continue
         seen_pairs.add((mic, ticker))
         kind = "etf" if "etp" in sec_type or "etf" in sec_type else "equity"
+        price_unit = "currency"
         if src_name == "euronext":
             ccy = "NOK" if mic == "XOSL" else "EUR"
             sources: dict[str, Any] = {"euronext": {"symbol": f"{isin}-{mic}", "isin": isin}}
+        elif src_name == "boerse_frankfurt":
+            ccy = "EUR"
+            if any(tok in sec_type for tok in ("bond", "note", "debt", "fixed income", "corp")):
+                kind = "bond"
+                price_unit = "pct_of_par"
+            sources = {
+                "boerse_frankfurt": {
+                    "symbol": isin,
+                    "isin": isin,
+                    "mic": mic,
+                    "price_unit": price_unit,
+                }
+            }
         elif src_name == "nasdaq":
             ccy = "USD"
             sources = {"nasdaq": ticker}
@@ -657,6 +674,7 @@ def _resolve_openfigi_isin(isin: str, *, post_json=_post_json, get_bytes=http_ge
                 mic=mic,
                 isin=isin,
                 ticker=ticker,
+                price_unit=price_unit,
                 fetchable_by=fetchable,
                 sources=sources,
             )

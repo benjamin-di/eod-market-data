@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.9.0] - 2026-12-02
+
+### Added
+
+- **Official Börse Frankfurt & Xetra Source (`boerse_frankfurt`):**
+  - Added `BoerseFrankfurtSource`, `parse_boerse_frankfurt_snapshot`, and `fetch_bf_data` in `eod_market_data.sources.boerse_frankfurt` supporting `XFRA` and `XETR` daily EOD history via public Deutsche Börse MDS WebSocket snapshots (`listTimeseries`) and signed REST bond master data (`master_data_bond`).
+  - Equities/ETFs emit `Bar` records; bonds (`price_unit="pct_of_par"`) emit `Point(field="clean_price_pct")` records as clean percentages of par.
+  - Added optional `frankfurt = ["websockets>=13,<18"]` extra (included in `[all]` and the container `Dockerfile`), keeping core `dependencies = []` zero-dependency.
+  - Extended `ALLOWED_EGRESS_HOSTS` with `api.live.deutsche-boerse.com` and `live.deutsche-boerse.com`.
+  - Extended `symbology.BLOOMBERG_EXCH_TO_MIC` and OpenFIGI ISIN resolution with `GY`/`GR` (`XETR`) and `GF` (`XFRA`) mapped to `boerse_frankfurt`.
+
+### Upgrade
+
+- Action required: None (additive minor release; install `eod-market-data[frankfurt]` when using Börse Frankfurt MDS history).
+- Rollback: compatible with `0.8.1`; no schema or wire changes.
+
 ## [0.8.1] - 2026-12-02
 
 ### Fixed

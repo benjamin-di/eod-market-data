@@ -23,6 +23,7 @@ from .sources import (
     AsxSource,
     B3CotahistSource,
     BankOfCanadaSource,
+    BoerseFrankfurtSource,
     BoeYieldCurveSource,
     CboeIndexSource,
     CentralBankFxSource,
@@ -61,6 +62,8 @@ def _builtin_source(name: str, calendar: Any) -> Any:
         return LseSource(calendar=calendar)
     if name == "euronext":
         return EuronextSource(calendar=calendar)
+    if name == "boerse_frankfurt":
+        return BoerseFrankfurtSource(calendar=calendar)
     if name == "hkex":
         return HkexSource(calendar=calendar)
     if name == "hkex_futures":

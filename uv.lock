@@ -592,7 +592,7 @@ wheels = [
 
 [[package]]
 name = "eod-market-data"
-version = "0.8.1"
+version = "0.9.0"
 source = { editable = "." }
 
 [package.optional-dependencies]
@@ -601,6 +601,7 @@ all = [
     { name = "exchange-calendars" },
     { name = "pandas" },
     { name = "pyyaml" },
+    { name = "websockets" },
     { name = "yfinance" },
 ]
 calendars = [
@@ -609,6 +610,9 @@ calendars = [
 ]
 centralbank = [
     { name = "centralbank-data" },
+]
+frankfurt = [
+    { name = "websockets" },
 ]
 mcp = [
     { name = "fastmcp" },
@@ -636,6 +640,7 @@ dev = [
     { name = "requests" },
     { name = "ruff" },
     { name = "uvicorn" },
+    { name = "websockets" },
     { name = "yfinance" },
 ]
 
@@ -653,10 +658,12 @@ requires-dist = [
     { name = "pyyaml", marker = "extra == 'all'", specifier = ">=6,<7" },
     { name = "pyyaml", marker = "extra == 'yaml'", specifier = ">=6,<7" },
     { name = "uvicorn", marker = "extra == 'mcp'", specifier = ">=0.30,<1" },
+    { name = "websockets", marker = "extra == 'all'", specifier = ">=13,<18" },
+    { name = "websockets", marker = "extra == 'frankfurt'", specifier = ">=13,<18" },
     { name = "yfinance", marker = "extra == 'all'", specifier = ">=0.2.50,<2" },
     { name = "yfinance", marker = "extra == 'yfinance'", specifier = ">=0.2.50,<2" },
 ]
-provides-extras = ["yfinance", "calendars", "pandas", "yaml", "centralbank", "mcp", "all"]
+provides-extras = ["yfinance", "calendars", "pandas", "yaml", "centralbank", "frankfurt", "mcp", "all"]
 
 [package.metadata.requires-dev]
 dev = [
@@ -669,6 +676,7 @@ dev = [
     { name = "requests", specifier = ">=2.32,<3" },
     { name = "ruff", specifier = ">=0.14" },
     { name = "uvicorn", specifier = ">=0.30" },
+    { name = "websockets", specifier = ">=13,<18" },
     { name = "yfinance", specifier = ">=0.2.50,<2" },
 ]
 

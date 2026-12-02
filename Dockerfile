@@ -10,7 +10,7 @@ COPY src ./src
 
 ENV UV_PROJECT_ENVIRONMENT=/opt/venv
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --locked --no-dev --no-editable --extra mcp --extra centralbank --compile-bytecode
+    uv sync --locked --no-dev --no-editable --extra mcp --extra centralbank --extra frankfurt --compile-bytecode
 
 FROM python:3.12.14-slim-trixie@sha256:f77ac9e44ae96ef2c90b8053ea08c31f8be030f824196b0ae4db6d462c84e51f
 
@@ -18,7 +18,7 @@ WORKDIR /app
 COPY --from=builder /opt/venv /opt/venv
 
 RUN mkdir -p /state && chown 1000:1000 /state && chmod 0750 /state \
-    && /opt/venv/bin/python -c "import eod_market_data.mcp_app, centralbank_data"
+    && /opt/venv/bin/python -c "import eod_market_data.mcp_app, centralbank_data, websockets"
 
 ARG VERSION=0.0.0
 ARG VCS_REF=unknown

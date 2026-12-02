@@ -58,14 +58,14 @@ class SymbologyAndUxV07Tests(unittest.TestCase):
             self.assertEqual(qs.get("NO_SUCH_COMPANY")["status"], "not_tracked")
 
     def test_symbology_resolve_isin_lse_disambiguation_and_euronext_mic_filter(self):
-        # Mock OpenFIGI returning two LN lines (DUSD USD + DGBP GBP) + unsupported Xetra (GR)
+        # Mock OpenFIGI returning two LN lines (DUSD USD + DGBP GBP) + unsupported SIX (SW)
         def fake_post(url, payload, **_kw):
             return [
                 {
                     "data": [
                         {"exchCode": "LN", "ticker": "DUSD", "name": "VANG FTSE AW USDA", "securityType": "ETP"},
                         {"exchCode": "LN", "ticker": "DGBP", "name": "VANG FTSE AW USDA", "securityType": "ETP"},
-                        {"exchCode": "GR", "ticker": "DEUR", "name": "VANG FTSE AW USDA", "securityType": "ETP"},
+                        {"exchCode": "SW", "ticker": "DCHF", "name": "VANG FTSE AW USDA", "securityType": "ETP"},
                     ]
                 }
             ]
