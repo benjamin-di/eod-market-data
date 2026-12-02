@@ -32,8 +32,9 @@ from .models import (
     ValidationError,
 )
 from .read import ReadStore
+from .service import QueryService
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 __all__ = [
     "ADJUSTMENT_BASES",
@@ -55,6 +56,7 @@ __all__ = [
     "ProviderRateLimitError",
     "ProviderSchemaError",
     "ProviderUnavailableError",
+    "QueryService",
     "ReadStore",
     "ReplaceWindow",
     "ResolvedBar",

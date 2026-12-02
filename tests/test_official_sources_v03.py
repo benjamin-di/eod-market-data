@@ -320,3 +320,82 @@ class OfficialSourcesV03Tests(unittest.TestCase):
             self.assertTrue(cal.is_session(mic, date(2026, 11, 27)), msg=mic)
             self.assertIsNotNone(cal.session_close_utc(mic, date(2026, 11, 27)))
             self.assertEqual(cal.expected_session(mic, date(2026, 11, 28)), date(2026, 11, 27))
+
+    def test_v031_live_e2e_regressions(self):
+        # 1. HKEX futures two-column header (Prev. Trading Day vs Trading Day of the Exchange)
+        two_col_html = (
+            "<TITLE>HANG SENG INDEX FUTURES DAILY MARKET REPORT</TITLE>\n"
+            "          Prev. Trading Day of the Exchange                       Trading Day of the Exchange\n"
+            "          30 NOV 2026, MONDAY                                     01 DEC 2026, TUESDAY\n"
+            "  DEC-26   22,860  22,906  22,629  22,669  14,348  |  22,615  22,834  22,561  53,788   22,820      -54  |\n"
+        )
+        hkf = parse_hkex_futures_report(
+            two_col_html,
+            (FetchTarget("XHKF:HSIF-DEC26", "DEC-26"),),
+            date(2026, 12, 1),
+        )
+        self.assertAlmostEqual(hkf.bars[0].close, 22820.0)
+        self.assertEqual(hkf.bars[0].volume, 53788.0)
+
+        # 2. LSE apidata parser (GBX -> GBP + OHLCV + identity validation)
+        from eod_market_data.sources import parse_lse_apidata
+
+        lse_batch = parse_lse_apidata(
+            {
+                "tidm": "ACME",
+                "isinCode": "GB0000000001",
+                "sedol": "0000001",
+                "segmentCode": "SET1",
+                "currency": "GBX",
+                "mic": "XLON",
+            },
+            {
+                "CURRENCY": "GBX",
+                "OFF_CLS_DT": "01 December 2026",
+                "OFF_CLOSE": "14,106",
+                "OPEN_PRC": "14,004",
+                "HIGH_1": "14,168",
+                "LOW_1": "13,960",
+                "ACVOL_1": "2,251,965",
+            },
+            "XLON:ACME",
+            tidm="ACME",
+            isin="GB0000000001",
+            sedol="0000001",
+            segment="SET1",
+            quote_unit="GBX",
+            session=date(2026, 12, 1),
+            calendar=self.cal,
+            now=self.now,
+        )
+        self.assertAlmostEqual(lse_batch.bars[0].close, 141.06)
+        self.assertAlmostEqual(lse_batch.bars[0].volume or 0.0, 2251965.0)
+
+        # 3. US Treasury "1.5 Month" alias
+        from eod_market_data.sources import parse_treasury_csv
+
+        tr = parse_treasury_csv('Date,"1 Mo","1.5 Month","10 Yr"\n12/01/2026,4.30,4.32,5.06\n')
+        by_sid = {p.series_id: p.value for p in tr.points}
+        self.assertAlmostEqual(by_sid["UST_PAR:1.5M"], 0.0432)
+        self.assertAlmostEqual(by_sid["UST_PAR:10Y"], 0.0506)
+
+        # 4. Top-level QueryService export + point-only instruments do not trigger empty_instrument warning
+        import tempfile
+        from pathlib import Path
+
+        from eod_market_data import Batch, Instrument, MarketDB, Point, QueryService, ReadStore
+        from eod_market_data.quality import check_db
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = MarketDB(Path(tmp) / "m.db")
+            db.ingest(
+                Batch(
+                    source="test",
+                    instruments=(Instrument("NYFED:SOFR", kind="rate", currency="USD"),),
+                    points=(Point("NYFED:SOFR", date(2026, 12, 1), "nyfed", "yield_pct", 0.0403),),
+                )
+            )
+            ro = ReadStore.open(db.path)
+            self.assertIsNotNone(QueryService(ro))
+            rep = check_db(ro, as_of=date(2026, 12, 1))
+            self.assertEqual(rep["warnings"], 0)

@@ -39,13 +39,14 @@ def parse_hkex_futures_report(
     """Parse HKEX Derivatives Daily Market Report HTML with strict report-date verification."""
     if "DAILY MARKET REPORT" not in text.upper():
         raise ProviderSchemaError("HKEX derivatives report header missing")
-    date_match = _REPORT_DATE_RE.search(text[:2000])
-    if not date_match:
+    date_matches = _REPORT_DATE_RE.findall(text[:2000])
+    if not date_matches:
         raise ProviderSchemaError("HKEX derivatives report missing trading date stamp")
     try:
-        report_date = datetime.strptime(date_match.group(1).upper(), "%d %b %Y").date()
+        # HKEX reports print "Prev. Trading Day" on the left and "Trading Day of the Exchange" on the right.
+        report_date = datetime.strptime(date_matches[-1].upper(), "%d %b %Y").date()
     except ValueError as exc:
-        raise ProviderSchemaError(f"Invalid HKEX derivatives report date: {date_match.group(1)!r}") from exc
+        raise ProviderSchemaError(f"Invalid HKEX derivatives report date: {date_matches[-1]!r}") from exc
     if report_date != session:
         raise ProviderSchemaError(f"HKEX derivatives report date {report_date} != requested {session}")
 

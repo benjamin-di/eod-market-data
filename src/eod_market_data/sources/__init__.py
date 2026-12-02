@@ -9,7 +9,7 @@ from .euronext import EuronextSource, parse_euronext_csv
 from .hkex import HkexSource, parse_hkex_dayquot
 from .hkex_futures import HkexFuturesSource, parse_hkex_futures_report
 from .india_udiff import IndiaUdiffSource, parse_india_udiff_csv
-from .lse import LseSource, parse_lse_close
+from .lse import LseSource, parse_lse_apidata, parse_lse_close
 from .nasdaq import NasdaqSource, parse_nasdaq_historical
 from .nyfed import NyFedRatesSource, parse_nyfed_rates
 from .planner import completed_session_for, plan_tasks
@@ -49,6 +49,7 @@ __all__ = [
     "parse_hkex_dayquot",
     "parse_hkex_futures_report",
     "parse_india_udiff_csv",
+    "parse_lse_apidata",
     "parse_lse_close",
     "parse_nasdaq_historical",
     "parse_nyfed_rates",

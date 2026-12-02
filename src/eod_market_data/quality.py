@@ -6,7 +6,7 @@ from datetime import UTC, date, datetime, timedelta
 from itertools import pairwise
 from typing import Any
 
-from .models import BasisMismatchError
+from .models import POINT_FIELDS, BasisMismatchError
 from .read import ReadStore
 
 
@@ -34,6 +34,32 @@ def check_db(
     for inst in instruments:
         raw = store.raw_bars(inst.instrument_id)
         if not raw:
+            # Point-based series (bonds pct_of_par, rates, FX) live in eod_points rather than eod_bars.
+            candidates = (
+                (inst.instrument_id, inst.instrument_id[3:])
+                if inst.instrument_id.startswith("FX:")
+                else (inst.instrument_id,)
+            )
+            pts = [p for sid in candidates for fld in POINT_FIELDS for p in store.points(sid, fld)]
+            if pts:
+                latest_pt = max(p.trade_date for p in pts)
+                expected = (
+                    calendar.expected_session(inst.mic, today)
+                    if (calendar is not None and inst.mic)
+                    else _default_expected_session(today)
+                )
+                if latest_pt < expected:
+                    findings.append(
+                        {
+                            "kind": "stale_series",
+                            "severity": "warn",
+                            "instrument_id": inst.instrument_id,
+                            "latest_date": latest_pt.isoformat(),
+                            "expected_date": expected.isoformat(),
+                            "mic": inst.mic,
+                        }
+                    )
+                continue
             findings.append(
                 {
                     "kind": "empty_instrument",

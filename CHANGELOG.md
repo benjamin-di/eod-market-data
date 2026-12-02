@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.3.1] - 2026-12-02
+
+### Fixed
+
+- **LSE (`LseSource`):** Migrated from retired `api.londonstockexchange.com` to `apidata.londonstockexchange.com` (`nrdp/v1`, `rdp/v1/ric`, `rdp/v1/pricing`) with OHLCV extraction and strict identity/GBX validation (`parse_lse_apidata`).
+- **US Treasury (`TreasurySource`):** Updated CSV archive URL to `daily-treasury-rate-archives/par-yield-curve-rates-{year}.csv` and added `"1.5 Month"` column alias.
+- **HKEX Futures (`HkexFuturesSource`):** Parse the `Trading Day of the Exchange` column (last date in report header) instead of `Prev. Trading Day of the Exchange`.
+- **Quality checks (`check_db`):** Recognize point-based instruments (`eod_points` for bonds/rates/FX) instead of emitting false `empty_instrument` warnings.
+- **Top-level API:** Re-export `QueryService` from `eod_market_data`.
+
+### Upgrade
+
+- Action required: None (drop-in patch release).
+- Rollback: Pin `eod-market-data==0.3.0`.
+
 ## [0.3.0] - 2026-12-02
 
 ### Added

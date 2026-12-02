@@ -11,13 +11,13 @@ from .base import FetchTask, http_get_bytes, sha256_bytes
 
 TREASURY_CSV_URL = (
     "https://home.treasury.gov/resource-center/data-chart-center/"
-    "interest-rates/daily-treasury-rates.csv/{year}/all"
-    "?type=daily_treasury_yield_curve&_format=csv"
+    "interest-rates/daily-treasury-rate-archives/par-yield-curve-rates-{year}.csv"
 )
 
 TENOR_LABEL_MAP: dict[str, str] = {
     "1 Mo": "1M",
     "1.5 Mo": "1.5M",
+    "1.5 Month": "1.5M",
     "2 Mo": "2M",
     "3 Mo": "3M",
     "4 Mo": "4M",
