@@ -12,9 +12,13 @@ from .base import FetchTask, http_get_bytes, sha256_bytes
 
 CBOE_INDICES: dict[str, str] = {
     "VIX": "VIX_History.csv",
+    "VIX3M": "VIX3M_History.csv",
     "VXN": "VXN_History.csv",
+    "RVX": "RVX_History.csv",
     "SKEW": "SKEW_History.csv",
     "VVIX": "VVIX_History.csv",
+    "OVX": "OVX_History.csv",
+    "GVZ": "GVZ_History.csv",
 }
 
 
@@ -37,7 +41,7 @@ def parse_cboe_index_csv(
     reader = csv.DictReader(io.StringIO(text.lstrip("\ufeff")))
     if not reader.fieldnames or "DATE" not in reader.fieldnames:
         raise ProviderSchemaError("Cboe index CSV missing DATE column")
-    close_col = next((c for c in ("CLOSE", "SKEW", "VVIX") if c in reader.fieldnames), None)
+    close_col = next((c for c in ("CLOSE", "SKEW", "VVIX", "OVX", "GVZ") if c in reader.fieldnames), None)
     if close_col is None:
         raise ProviderSchemaError(f"Cboe index CSV missing close column: {reader.fieldnames!r}")
 

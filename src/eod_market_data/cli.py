@@ -19,19 +19,29 @@ from .models import Batch, MarketDataError
 from .quality import check_db
 from .read import ReadStore
 from .sources import (
+    AsxSource,
     B3CotahistSource,
     BankOfCanadaSource,
+    BoeYieldCurveSource,
     CboeIndexSource,
     CentralBankFxSource,
     CentralBankSeriesSource,
+    CmeTermSofrSource,
+    DtccSdrSwapsSource,
     EuronextSource,
     HkexFuturesSource,
     HkexSource,
+    HkmaSource,
+    ImfFxSource,
     IndiaUdiffSource,
     LseSource,
+    MofJgbSource,
     NasdaqSource,
     NyFedRatesSource,
+    RiksbankSwestrSource,
+    SgxSource,
     TaifexSource,
+    TmxSource,
     TreasurySource,
     TwelveDataFxSource,
     TwseSource,
@@ -51,9 +61,33 @@ def _builtin_source(name: str, calendar: Any) -> Any:
     if name == "nasdaq":
         return NasdaqSource(calendar=calendar)
     if name == "treasury":
-        return TreasurySource()
+        return TreasurySource(mode="par")
+    if name == "treasury_real":
+        return TreasurySource(mode="real")
+    if name == "treasury_bills":
+        return TreasurySource(mode="bills")
     if name == "nyfed":
         return NyFedRatesSource()
+    if name == "dtcc_sdr":
+        return DtccSdrSwapsSource()
+    if name == "cme_sofr":
+        return CmeTermSofrSource()
+    if name == "boe_ois":
+        return BoeYieldCurveSource(mode="ois")
+    if name == "boe_gilts":
+        return BoeYieldCurveSource(mode="nominal")
+    if name == "boe_gilts_real":
+        return BoeYieldCurveSource(mode="real")
+    if name == "mof_jgb":
+        return MofJgbSource()
+    if name == "hkma_hibor":
+        return HkmaSource(mode="hibor")
+    if name == "hkma_fx":
+        return HkmaSource(mode="fx")
+    if name == "swestr":
+        return RiksbankSwestrSource()
+    if name == "imf_fx":
+        return ImfFxSource()
     if name == "boc":
         return BankOfCanadaSource(mode="fx")
     if name == "boc_yields":
@@ -68,6 +102,12 @@ def _builtin_source(name: str, calendar: Any) -> Any:
         return TwseSource()
     if name == "taifex":
         return TaifexSource()
+    if name == "tmx":
+        return TmxSource(calendar=calendar)
+    if name == "sgx":
+        return SgxSource()
+    if name == "asx":
+        return AsxSource()
     if name == "twelvedata":
         return TwelveDataFxSource()
     if name == "ecb":

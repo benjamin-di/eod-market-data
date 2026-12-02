@@ -6,6 +6,14 @@ from .base import FetchTarget, FetchTask, PullSource, RateLimiter, http_get_byte
 from .cboe import CboeIndexSource, parse_cboe_index_csv
 from .centralbank import CentralBankFxSource, CentralBankSeriesSource, parse_ecb_fx_observations
 from .euronext import EuronextSource, parse_euronext_csv
+from .exchanges_apac_ca import (
+    AsxSource,
+    SgxSource,
+    TmxSource,
+    parse_asx_key_statistics,
+    parse_sgx_stock,
+    parse_tmx_timeseries,
+)
 from .hkex import HkexSource, parse_hkex_dayquot
 from .hkex_futures import HkexFuturesSource, parse_hkex_futures_report
 from .india_udiff import IndiaUdiffSource, parse_india_udiff_csv
@@ -13,47 +21,87 @@ from .lse import LseSource, parse_lse_apidata, parse_lse_close
 from .nasdaq import NasdaqSource, parse_nasdaq_historical
 from .nyfed import NyFedRatesSource, parse_nyfed_rates
 from .planner import completed_session_for, plan_tasks
+from .sovereign_rates import (
+    HkmaSource,
+    ImfFxSource,
+    MofJgbSource,
+    RiksbankSwestrSource,
+    parse_hkma_fx,
+    parse_hkma_hibor,
+    parse_imf_sdr_tsv,
+    parse_mof_jgb_csv,
+    parse_riksbank_swestr,
+)
+from .swaps import (
+    BoeYieldCurveSource,
+    CmeTermSofrSource,
+    DtccSdrSwapsSource,
+    parse_boe_curve_xlsx,
+    parse_cme_term_sofr,
+    parse_dtcc_sdr_rates_csv,
+)
 from .taiwan import TaifexSource, TwseSource, parse_taifex_futures_csv, parse_twse_day_all_csv
 from .treasury import TreasurySource, parse_treasury_csv
 from .twelvedata import TwelveDataFxSource, parse_twelvedata_bars, parse_twelvedata_fx
 
 __all__ = [
+    "AsxSource",
     "B3CotahistSource",
     "BankOfCanadaSource",
+    "BoeYieldCurveSource",
     "CboeIndexSource",
     "CentralBankFxSource",
     "CentralBankSeriesSource",
+    "CmeTermSofrSource",
+    "DtccSdrSwapsSource",
     "EuronextSource",
     "FetchTarget",
     "FetchTask",
     "HkexFuturesSource",
     "HkexSource",
+    "HkmaSource",
+    "ImfFxSource",
     "IndiaUdiffSource",
     "LseSource",
+    "MofJgbSource",
     "NasdaqSource",
     "NyFedRatesSource",
     "PullSource",
     "RateLimiter",
+    "RiksbankSwestrSource",
+    "SgxSource",
     "TaifexSource",
+    "TmxSource",
     "TreasurySource",
     "TwelveDataFxSource",
     "TwseSource",
     "completed_session_for",
     "http_get_bytes",
+    "parse_asx_key_statistics",
     "parse_b3_cotahist",
     "parse_boc_fx",
     "parse_boc_yields",
+    "parse_boe_curve_xlsx",
     "parse_cboe_index_csv",
+    "parse_cme_term_sofr",
+    "parse_dtcc_sdr_rates_csv",
     "parse_ecb_fx_observations",
     "parse_euronext_csv",
     "parse_hkex_dayquot",
     "parse_hkex_futures_report",
+    "parse_hkma_fx",
+    "parse_hkma_hibor",
+    "parse_imf_sdr_tsv",
     "parse_india_udiff_csv",
     "parse_lse_apidata",
     "parse_lse_close",
+    "parse_mof_jgb_csv",
     "parse_nasdaq_historical",
     "parse_nyfed_rates",
+    "parse_riksbank_swestr",
+    "parse_sgx_stock",
     "parse_taifex_futures_csv",
+    "parse_tmx_timeseries",
     "parse_treasury_csv",
     "parse_twelvedata_bars",
     "parse_twelvedata_fx",

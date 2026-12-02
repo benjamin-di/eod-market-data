@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.5.0] - 2026-12-02
+
+### Added
+
+- **Official Swap, OIS, Money Market & Sovereign Curve Sources (zero-key stdlib):**
+  - **DTCC CFTC SDR Swaps (`dtcc_sdr`):** Daily spot-starting par IRS swap curves (median fixed rate, 1Y–30Y) across USD, EUR, GBP, CHF, JPY, CAD, AUD, SEK, etc. from official CFTC cumulative SDR ZIP archives.
+  - **CME Term SOFR (`cme_sofr`):** Official 1M/3M/6M/1Y Term SOFR + 30d/90d/180d compounded SOFR averages.
+  - **Bank of England OIS & Gilt Curves (`boe_ois`, `boe_gilts`, `boe_gilts_real`):** Official GBP SONIA OIS swap curve, Gilt nominal, and Gilt real daily XLSX curves parsed with zero-dep stdlib `zipfile` + `xml.etree.ElementTree`.
+  - **US Treasury Real (TIPS) & T-Bills (`treasury_real`, `treasury_bills`):** Extended `TreasurySource(mode="par"|"real"|"bills")` for 5Y–30Y TIPS real yields and 4W–52W T-bill coupon-equivalent yields.
+  - **Japan MoF JGB (`mof_jgb`):** Official 1Y–40Y Japanese Government Bond daily yield curve CSV.
+  - **HKMA (`hkma_hibor`, `hkma_fx`):** Official daily HIBOR fixings (ON–12M) and HKMA daily FX rates.
+  - **Riksbank SWESTR (`swestr`)** & **IMF SDR FX (`imf_fx`)**: Official SEK overnight reference rate and IMF multi-currency SDR rates.
+- **Official Exchange & Volatility Expansion:**
+  - **TMX Canada (`tmx`):** Official Toronto Stock Exchange (`XTSE`) GraphQL historical OHLCV bars.
+  - **SGX Singapore (`sgx`):** Official `XSES` completed-session stock/REIT/ETF closes.
+  - **ASX Australia (`asx`):** Official `XASX` completed-session equity/ETF closes with optional ISIN check.
+  - **Cboe Volatility (`cboe`):** Added `VIX3M`, `RVX`, `OVX` (Oil Vol), and `GVZ` (Gold Vol).
+
+### Upgrade
+
+- Action required: None (100% additive minor release; zero new dependencies).
+- Rollback: Pin `eod-market-data==0.4.0`.
+
 ## [0.4.0] - 2026-12-02
 
 ### Changed

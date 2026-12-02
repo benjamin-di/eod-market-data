@@ -32,6 +32,7 @@ VENUE_CLOSE_TIMES: dict[str, tuple[str | tzinfo, time]] = {
     "XTAI": (timezone(timedelta(hours=8)), time(13, 30)),
     "XTAF": (timezone(timedelta(hours=8)), time(13, 45)),
     "XHKF": (timezone(timedelta(hours=8)), time(16, 30)),
+    "XSES": (timezone(timedelta(hours=8)), time(17, 0)),
     "BVMF": ("America/Sao_Paulo", time(17, 0)),
 }
 

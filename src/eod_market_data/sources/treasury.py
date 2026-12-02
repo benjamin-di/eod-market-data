@@ -9,10 +9,21 @@ from datetime import date, datetime
 from ..models import Batch, Point, ProviderSchemaError
 from .base import FetchTask, http_get_bytes, sha256_bytes
 
-TREASURY_CSV_URL = (
-    "https://home.treasury.gov/resource-center/data-chart-center/"
-    "interest-rates/daily-treasury-rate-archives/par-yield-curve-rates-{year}.csv"
-)
+TREASURY_CSV_URLS: dict[str, str] = {
+    "par": (
+        "https://home.treasury.gov/resource-center/data-chart-center/"
+        "interest-rates/daily-treasury-rate-archives/par-yield-curve-rates-{year}.csv"
+    ),
+    "real": (
+        "https://home.treasury.gov/resource-center/data-chart-center/"
+        "interest-rates/daily-treasury-rate-archives/par-real-yield-curve-rates-{year}.csv"
+    ),
+    "bills": (
+        "https://home.treasury.gov/resource-center/data-chart-center/"
+        "interest-rates/daily-treasury-rate-archives/bill-rates-{year}.csv"
+    ),
+}
+TREASURY_CSV_URL = TREASURY_CSV_URLS["par"]
 
 TENOR_LABEL_MAP: dict[str, str] = {
     "1 Mo": "1M",
@@ -30,6 +41,20 @@ TENOR_LABEL_MAP: dict[str, str] = {
     "10 Yr": "10Y",
     "20 Yr": "20Y",
     "30 Yr": "30Y",
+    # Real yield curve (TIPS) columns
+    "5 YR": "5Y",
+    "7 YR": "7Y",
+    "10 YR": "10Y",
+    "20 YR": "20Y",
+    "30 YR": "30Y",
+    # T-bill coupon-equivalent columns
+    "4 WEEKS COUPON EQUIVALENT": "4W",
+    "6 WEEKS COUPON EQUIVALENT": "6W",
+    "8 WEEKS COUPON EQUIVALENT": "8W",
+    "13 WEEKS COUPON EQUIVALENT": "13W",
+    "17 WEEKS COUPON EQUIVALENT": "17W",
+    "26 WEEKS COUPON EQUIVALENT": "26W",
+    "52 WEEKS COUPON EQUIVALENT": "52W",
 }
 
 
@@ -74,22 +99,27 @@ def parse_treasury_csv(
 
 
 class TreasurySource:
-    """Official US Treasury par-yield curve PullSource."""
+    """Official US Treasury daily yield curve PullSource (`par`, `real` TIPS, or `bills`)."""
 
     name = "treasury"
     basis = "unadjusted"
     granularity = "symbol_batch"
 
-    def __init__(self, *, curve_id: str = "UST_PAR", get_bytes=http_get_bytes) -> None:
-        self.curve_id = curve_id
+    def __init__(self, *, mode: str = "par", curve_id: str | None = None, get_bytes=http_get_bytes) -> None:
+        if mode not in TREASURY_CSV_URLS:
+            raise ValueError(f"Unsupported US Treasury mode: {mode!r} (choose from {sorted(TREASURY_CSV_URLS)})")
+        self.mode = mode
+        default_curves = {"par": "UST_PAR", "real": "UST_REAL", "bills": "UST_BILL"}
+        self.curve_id = curve_id or default_curves[mode]
         self._get_bytes = get_bytes
 
     def fetch(self, task: FetchTask) -> Batch:
         years = range(task.start_date.year, task.end_date.year + 1)
         all_points: list[Point] = []
         last_hash = ""
+        template = TREASURY_CSV_URLS[self.mode]
         for year in years:
-            raw = self._get_bytes(TREASURY_CSV_URL.format(year=year), timeout=20.0)
+            raw = self._get_bytes(template.format(year=year), timeout=20.0)
             last_hash = sha256_bytes(raw)
             batch = parse_treasury_csv(
                 raw.decode("utf-8", "replace"),

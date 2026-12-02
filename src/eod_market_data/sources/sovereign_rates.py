@@ -1,0 +1,327 @@
+"""Official sovereign & central-bank rates/FX: Japan MoF JGB, HKMA HIBOR/FX, Riksbank SWESTR, IMF SDR."""
+
+from __future__ import annotations
+
+import csv
+import io
+import json
+import math
+from datetime import date, datetime
+
+from ..models import Batch, Point, ProviderSchemaError, ValidationError
+from .base import FetchTask, http_get_bytes, sha256_bytes
+
+MOF_JGB_URL = "https://www.mof.go.jp/english/policy/jgbs/reference/interest_rate/jgbcme.csv"
+HKMA_HIBOR_URL = (
+    "https://api.hkma.gov.hk/public/market-data-and-statistics/monthly-statistical-bulletin/"
+    "er-ir/hk-interbank-ir-daily?segment=hibor.fixing&pagesize=100"
+)
+HKMA_FX_URL = (
+    "https://api.hkma.gov.hk/public/market-data-and-statistics/monthly-statistical-bulletin/"
+    "er-ir/er-eeri-daily?pagesize=100"
+)
+RIKSBANK_SWESTR_URL = "https://api.riksbank.se/swestr/v1/all/SWESTR?fromDate={start}"
+IMF_SDR_TSV_URL = "https://www.imf.org/external/np/fin/data/rms_five.aspx?tsvflag=Y"
+
+HKMA_HIBOR_FIELDS: dict[str, str] = {
+    "ir_overnight": "ON",
+    "ir_1w": "1W",
+    "ir_1m": "1M",
+    "ir_3m": "3M",
+    "ir_6m": "6M",
+    "ir_9m": "9M",
+    "ir_12m": "12M",
+}
+
+IMF_CURRENCY_CODES: dict[str, str] = {
+    "U.S. dollar": "USD",
+    "Euro": "EUR",
+    "Chinese yuan": "CNY",
+    "Japanese yen": "JPY",
+    "U.K. pound": "GBP",
+    "Australian dollar": "AUD",
+    "Brazilian real": "BRL",
+    "Canadian dollar": "CAD",
+    "Indian rupee": "INR",
+    "Korean won": "KRW",
+    "Mexican peso": "MXN",
+    "New Zealand dollar": "NZD",
+    "Norwegian krone": "NOK",
+    "Singapore dollar": "SGD",
+    "South African rand": "ZAR",
+    "Swedish krona": "SEK",
+    "Swiss franc": "CHF",
+}
+
+
+def parse_mof_jgb_csv(
+    text: str,
+    *,
+    curve_id: str = "JGB",
+    start: date | None = None,
+    end: date | None = None,
+    payload_sha256: str = "",
+) -> Batch:
+    """Parse Japan Ministry of Finance daily JGB yield curve CSV (1Y–40Y)."""
+    lines = [ln for ln in text.lstrip("\ufeff").splitlines() if ln.strip()]
+    header_idx = next((i for i, ln in enumerate(lines) if ln.startswith("Date,")), None)
+    if header_idx is None:
+        raise ProviderSchemaError("MoF JGB CSV missing Date header row")
+    reader = csv.DictReader(io.StringIO("\n".join(lines[header_idx:])))
+    tenors = [c for c in (reader.fieldnames or []) if c and c != "Date"]
+    points: list[Point] = []
+    for row in reader:
+        raw_d = (row.get("Date") or "").strip()
+        if not raw_d:
+            continue
+        try:
+            parts = raw_d.split("/")
+            d = date(int(parts[0]), int(parts[1]), int(parts[2]))
+        except (ValueError, IndexError):
+            continue
+        if start and d < start:
+            continue
+        if end and d > end:
+            continue
+        for tenor in tenors:
+            raw_v = (row.get(tenor) or "").strip()
+            if not raw_v or raw_v == "-":
+                continue
+            val = float(raw_v)
+            if math.isfinite(val):
+                points.append(Point(f"{curve_id}:{tenor.strip()}", d, "mof_jgb", "yield_pct", val / 100.0))
+    if not points:
+        raise ProviderSchemaError("MoF JGB CSV returned no observations in requested range")
+    return Batch(source="mof_jgb", points=tuple(points), payload_sha256=payload_sha256)
+
+
+class MofJgbSource:
+    """Official Japan Ministry of Finance JGB yield curve CSV PullSource."""
+
+    name = "mof_jgb"
+    basis = "unadjusted"
+    granularity = "symbol_batch"
+
+    def __init__(self, *, get_bytes=http_get_bytes) -> None:
+        self._get_bytes = get_bytes
+
+    def fetch(self, task: FetchTask) -> Batch:
+        raw = self._get_bytes(MOF_JGB_URL, headers={"User-Agent": "Mozilla/5.0"}, timeout=20.0)
+        return parse_mof_jgb_csv(
+            raw.decode("utf-8", "replace"),
+            start=task.start_date,
+            end=task.end_date,
+            payload_sha256=sha256_bytes(raw),
+        )
+
+
+def parse_hkma_hibor(
+    payload: dict,
+    *,
+    start: date | None = None,
+    end: date | None = None,
+    payload_sha256: str = "",
+) -> Batch:
+    """Parse HKMA official daily HIBOR fixing JSON into `HIBOR:{TENOR}` (`yield_pct`, decimal)."""
+    records = (payload.get("result") or {}).get("records") if isinstance(payload, dict) else None
+    if not isinstance(records, list):
+        raise ProviderSchemaError("HKMA HIBOR response missing result.records")
+    points: list[Point] = []
+    for rec in records:
+        if not isinstance(rec, dict) or not rec.get("end_of_day"):
+            continue
+        d = date.fromisoformat(str(rec["end_of_day"])[:10])
+        if start and d < start:
+            continue
+        if end and d > end:
+            continue
+        for key, tenor in HKMA_HIBOR_FIELDS.items():
+            raw_v = rec.get(key)
+            if raw_v is None or isinstance(raw_v, bool):
+                continue
+            val = float(raw_v)
+            if math.isfinite(val):
+                points.append(Point(f"HIBOR:{tenor}", d, "hkma", "yield_pct", val / 100.0))
+    if not points:
+        raise ProviderSchemaError("HKMA HIBOR returned no observations in requested range")
+    return Batch(source="hkma", points=tuple(points), payload_sha256=payload_sha256)
+
+
+def parse_hkma_fx(
+    payload: dict,
+    *,
+    currencies: set[str] | None = None,
+    start: date | None = None,
+    end: date | None = None,
+    payload_sha256: str = "",
+) -> Batch:
+    """Parse HKMA official daily FX JSON into `{CCY}/HKD` (`fx_rate`)."""
+    records = (payload.get("result") or {}).get("records") if isinstance(payload, dict) else None
+    if not isinstance(records, list):
+        raise ProviderSchemaError("HKMA FX response missing result.records")
+    allowed = {c.strip().upper() for c in currencies} if currencies else None
+    points: list[Point] = []
+    for rec in records:
+        if not isinstance(rec, dict) or not rec.get("end_of_day"):
+            continue
+        d = date.fromisoformat(str(rec["end_of_day"])[:10])
+        if start and d < start:
+            continue
+        if end and d > end:
+            continue
+        for key, raw_v in rec.items():
+            if len(key) != 3 or not key.isalpha() or raw_v is None or isinstance(raw_v, bool):
+                continue
+            ccy = key.upper()
+            if allowed is not None and ccy not in allowed:
+                continue
+            val = float(raw_v)
+            if math.isfinite(val) and val > 0:
+                points.append(Point(f"{ccy}/HKD", d, "hkma", "fx_rate", val))
+    if not points:
+        raise ProviderSchemaError("HKMA FX returned no observations in requested range")
+    return Batch(source="hkma", points=tuple(points), payload_sha256=payload_sha256)
+
+
+class HkmaSource:
+    """Official Hong Kong Monetary Authority HIBOR (`hibor`) and FX (`fx`) JSON PullSource."""
+
+    name = "hkma"
+    basis = "unadjusted"
+    granularity = "symbol_batch"
+
+    def __init__(self, *, mode: str = "hibor", get_bytes=http_get_bytes) -> None:
+        if mode not in {"hibor", "fx"}:
+            raise ValidationError(f"Unsupported HKMA mode: {mode!r} (expected 'hibor' or 'fx')")
+        self.mode = mode
+        self._get_bytes = get_bytes
+
+    def fetch(self, task: FetchTask) -> Batch:
+        url = HKMA_HIBOR_URL if self.mode == "hibor" else HKMA_FX_URL
+        raw = self._get_bytes(url, headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"}, timeout=20.0)
+        h = sha256_bytes(raw)
+        data = json.loads(raw.decode("utf-8"))
+        if self.mode == "hibor":
+            return parse_hkma_hibor(data, start=task.start_date, end=task.end_date, payload_sha256=h)
+        ccys = {t.symbol.split("/")[0].strip().upper() for t in task.targets if t.symbol.strip()} or None
+        return parse_hkma_fx(data, currencies=ccys, start=task.start_date, end=task.end_date, payload_sha256=h)
+
+
+def parse_riksbank_swestr(
+    payload: list,
+    *,
+    start: date | None = None,
+    end: date | None = None,
+    payload_sha256: str = "",
+) -> Batch:
+    """Parse Sveriges Riksbank SWESTR official JSON list into `RIKSBANK:SWESTR` (`yield_pct`)."""
+    if not isinstance(payload, list):
+        raise ProviderSchemaError("Riksbank SWESTR response is not a list")
+    points: list[Point] = []
+    for rec in payload:
+        if not isinstance(rec, dict) or not rec.get("date") or rec.get("rate") is None:
+            continue
+        d = date.fromisoformat(str(rec["date"])[:10])
+        if start and d < start:
+            continue
+        if end and d > end:
+            continue
+        val = float(rec["rate"])
+        if math.isfinite(val):
+            points.append(Point("RIKSBANK:SWESTR", d, "swestr", "yield_pct", val / 100.0))
+    if not points:
+        raise ProviderSchemaError("Riksbank SWESTR returned no observations in requested range")
+    return Batch(source="swestr", points=tuple(points), payload_sha256=payload_sha256)
+
+
+class RiksbankSwestrSource:
+    """Official Sveriges Riksbank SWESTR overnight rate JSON PullSource."""
+
+    name = "swestr"
+    basis = "unadjusted"
+    granularity = "symbol_batch"
+
+    def __init__(self, *, get_bytes=http_get_bytes) -> None:
+        self._get_bytes = get_bytes
+
+    def fetch(self, task: FetchTask) -> Batch:
+        url = RIKSBANK_SWESTR_URL.format(start=task.start_date.isoformat())
+        raw = self._get_bytes(url, headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"}, timeout=20.0)
+        return parse_riksbank_swestr(
+            json.loads(raw.decode("utf-8")),
+            start=task.start_date,
+            end=task.end_date,
+            payload_sha256=sha256_bytes(raw),
+        )
+
+
+def parse_imf_sdr_tsv(
+    text: str,
+    *,
+    currencies: set[str] | None = None,
+    start: date | None = None,
+    end: date | None = None,
+    payload_sha256: str = "",
+) -> Batch:
+    """Parse IMF 5-day SDR TSV (`SDRs per Currency unit`) into `{CCY}/XDR` (`fx_rate`)."""
+    lines = text.splitlines()
+    header_idx = next((i for i, ln in enumerate(lines) if ln.startswith("Currency\t")), None)
+    if header_idx is None:
+        raise ProviderSchemaError("IMF SDR TSV missing Currency header")
+    hdr_cols = lines[header_idx].split("\t")
+    col_dates: list[date | None] = []
+    for raw_d in hdr_cols[1:]:
+        raw_d = raw_d.strip()
+        try:
+            col_dates.append(datetime.strptime(raw_d, "%B %d, %Y").date())
+        except ValueError:
+            col_dates.append(None)
+
+    allowed = {c.strip().upper() for c in currencies} if currencies else None
+    points: list[Point] = []
+    for ln in lines[header_idx + 1 :]:
+        if not ln.strip():
+            break  # stop before second section ("Currency units per SDR")
+        parts = ln.split("\t")
+        code = IMF_CURRENCY_CODES.get(parts[0].strip())
+        if not code or (allowed is not None and code not in allowed):
+            continue
+        for d, raw_v in zip(col_dates, parts[1:], strict=False):
+            if d is None or not raw_v.strip():
+                continue
+            if start and d < start:
+                continue
+            if end and d > end:
+                continue
+            val = float(raw_v.strip().replace(",", ""))
+            if math.isfinite(val) and val > 0:
+                points.append(Point(f"{code}/XDR", d, "imf_fx", "fx_rate", val))
+    if not points:
+        raise ProviderSchemaError("IMF SDR TSV returned no observations in requested range")
+    return Batch(source="imf_fx", points=tuple(points), payload_sha256=payload_sha256)
+
+
+class ImfFxSource:
+    """Official IMF SDR & multi-currency daily FX TSV PullSource."""
+
+    name = "imf_fx"
+    basis = "unadjusted"
+    granularity = "symbol_batch"
+
+    def __init__(self, *, get_bytes=http_get_bytes) -> None:
+        self._get_bytes = get_bytes
+
+    def fetch(self, task: FetchTask) -> Batch:
+        raw = self._get_bytes(
+            IMF_SDR_TSV_URL,
+            headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36", "Accept": "*/*"},
+            timeout=20.0,
+        )
+        ccys = {t.symbol.split("/")[0].strip().upper() for t in task.targets if t.symbol.strip()} or None
+        return parse_imf_sdr_tsv(
+            raw.decode("utf-8", "replace"),
+            currencies=ccys,
+            start=task.start_date,
+            end=task.end_date,
+            payload_sha256=sha256_bytes(raw),
+        )
