@@ -399,3 +399,79 @@ class OfficialSourcesV03Tests(unittest.TestCase):
             self.assertIsNotNone(QueryService(ro))
             rep = check_db(ro, as_of=date(2026, 12, 1))
             self.assertEqual(rep["warnings"], 0)
+
+    def test_v040_gzip_point_planner_and_parallel_sync(self):
+        import gzip
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+
+        from eod_market_data import Batch, Instrument, MarketDB, Point, ReadStore
+        from eod_market_data.sources import (
+            BankOfCanadaSource,
+            CentralBankSeriesSource,
+            EuronextSource,
+            NyFedRatesSource,
+            TreasurySource,
+            http_get_bytes,
+            plan_tasks,
+        )
+
+        # 1. http_get_bytes transparently decompresses gzip responses
+        payload = b"hello market data" * 20
+        gz_bytes = gzip.compress(payload)
+
+        class _FakeResp:
+            def __init__(self) -> None:
+                self.headers = {"Content-Encoding": "gzip"}
+
+            def read(self):
+                return gz_bytes
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        with patch("urllib.request.urlopen", return_value=_FakeResp()):
+            self.assertEqual(http_get_bytes("https://example.invalid/data.csv"), payload)
+
+        # 2. Point-aware plan_tasks emits 0 tasks when point series are already stored
+        with tempfile.TemporaryDirectory() as tmp:
+            db = MarketDB(Path(tmp) / "m.db")
+            d1 = date(2026, 12, 1)
+            db.ingest(
+                Batch(
+                    source="seed",
+                    instruments=(
+                        Instrument("NYFED:SOFR", kind="rate", currency="USD"),
+                        Instrument("UST_PAR:10Y", kind="rate", currency="USD"),
+                        Instrument("BOC_PAR:10Y", kind="rate", currency="CAD"),
+                        Instrument("FX:USD/CAD", kind="fx", currency="CAD"),
+                        Instrument("ECB_AAA:10Y", kind="rate", currency="EUR"),
+                        Instrument(
+                            "XPAR:FR0000000099", kind="bond", price_unit="pct_of_par", currency="EUR", mic="XPAR"
+                        ),
+                    ),
+                    points=(
+                        Point("NYFED:SOFR", d1, "nyfed", "yield_pct", 0.0403),
+                        Point("UST_PAR:10Y", d1, "treasury", "yield_pct", 0.0506),
+                        Point("BOC_PAR:10Y", d1, "boc", "yield_pct", 0.037),
+                        Point("USD/CAD", d1, "boc", "fx_rate", 1.4265),
+                        Point("ECB_AAA:10Y", d1, "ecb", "yield_pct", 0.0331),
+                        Point("XPAR:FR0000000099", d1, "euronext", "clean_price_pct", 95.27),
+                    ),
+                )
+            )
+            ro = ReadStore.open(db.path)
+            for src, tgt in [
+                (NyFedRatesSource(), FetchTarget("NYFED:SOFR", "SOFR")),
+                (TreasurySource(), FetchTarget("UST_PAR:10Y", "UST_PAR")),
+                (BankOfCanadaSource(mode="yields"), FetchTarget("BOC_PAR:10Y", "10Y")),
+                (BankOfCanadaSource(mode="fx"), FetchTarget("FX:USD/CAD", "USD/CAD")),
+                (CentralBankSeriesSource(), FetchTarget("ECB_AAA:10Y", "ecb:YC:B.U2.EUR.4F.G_N_A.SV_C_YM.SR_10Y")),
+                (EuronextSource(), FetchTarget("XPAR:FR0000000099", "FR0000000099-XPAR", mic="XPAR")),
+            ]:
+                tasks = plan_tasks(src, (tgt,), start=d1, end=d1, store=ro, calendar=self.cal, now=self.now)
+                self.assertEqual(tasks, [], msg=f"Expected 0 repeat tasks for {src.name}")

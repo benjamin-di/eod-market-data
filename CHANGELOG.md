@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.4.0] - 2026-12-02
+
+### Changed
+
+- **Point-aware incremental planning (`plan_tasks`):** Checks `eod_points` across all `POINT_FIELDS` (including `treasury`, `nyfed`, `boc`, `boc_yields`, `centralbank`, and Euronext bonds) so repeat syncs emit 0 HTTP tasks when already up to date.
+- **HTTP `gzip` compression (`http_get_bytes`):** Sends `Accept-Encoding: gzip` and transparently decompresses gzipped responses (e.g. HKEX Daily Quotations 25.5 MB → 4.0 MB).
+- **`ReadStore` single-connection reuse & $O(1)$ `latest()`:** Reuses a single SQLite connection inside `series()`, `latest()`, `fx_rate()`, and batch queries, and uses `MAX(trade_date)` index lookup in `latest()`.
+
+### Added
+
+- **Parallel source fetching in `eod-data sync`:** Added `--workers` (default `0` = auto up to 6 concurrent source workers, `1` = sequential) with serialized main-thread SQLite ingestion, cutting multi-source sync latency ~3.5x while preserving per-source rate limits.
+- **Batch MCP & `QueryService` endpoints + `eod_get_points`:**
+  - `QueryService.get_latest_batch(instrument_ids)` and `ReadStore.latest_batch()` (single SQLite connection).
+  - `QueryService.get_fx_rates(pairs, on)` and `ReadStore.fx_rates_batch()` (single SQLite connection).
+  - Mounted `eod_get_latest_batch`, `eod_get_fx_rates`, and `eod_get_points` in `mcp_server.register()` (9 read-only tools total).
+
+### Upgrade
+
+- Action required: None (additive minor release; zero new dependencies).
+- Rollback: Pin `eod-market-data==0.3.1`.
+
 ## [0.3.1] - 2026-12-02
 
 ### Fixed

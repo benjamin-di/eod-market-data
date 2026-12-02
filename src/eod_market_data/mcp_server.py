@@ -64,6 +64,29 @@ def register(server: Any, service: QueryService, *, prefix: str = "eod_") -> lis
     def get_latest(instrument_id: str, providers: list[str] | None = None) -> dict[str, Any]:
         return execute_safe(service.get_latest, instrument_id, providers=providers)
 
+    def get_latest_batch(instrument_ids: list[str], providers: list[str] | None = None) -> dict[str, Any]:
+        return execute_safe(service.get_latest_batch, instrument_ids, providers=providers)
+
+    def get_points(
+        series_id: str,
+        field: str,
+        start: str | None = None,
+        end: str | None = None,
+        providers: list[str] | None = None,
+        limit: int = DEFAULT_LIMIT,
+        cursor: str | None = None,
+    ) -> dict[str, Any]:
+        return execute_safe(
+            service.get_points,
+            series_id,
+            field,
+            start=start,
+            end=end,
+            providers=providers,
+            limit=limit,
+            cursor=cursor,
+        )
+
     def get_fx_rate(
         base_ccy: str,
         quote_ccy: str,
@@ -75,6 +98,20 @@ def register(server: Any, service: QueryService, *, prefix: str = "eod_") -> lis
             service.get_fx_rate,
             base_ccy,
             quote_ccy,
+            on,
+            providers=providers,
+            max_staleness_days=max_staleness_days,
+        )
+
+    def get_fx_rates(
+        pairs: list[str],
+        on: str,
+        providers: list[str] | None = None,
+        max_staleness_days: int = 7,
+    ) -> dict[str, Any]:
+        return execute_safe(
+            service.get_fx_rates,
+            pairs,
             on,
             providers=providers,
             max_staleness_days=max_staleness_days,
@@ -99,7 +136,22 @@ def register(server: Any, service: QueryService, *, prefix: str = "eod_") -> lis
         (f"{prefix}list_instruments", "List stored instruments with pagination.", list_instruments),
         (f"{prefix}get_series", "Fetch resolved EOD OHLCV bars for an instrument.", get_series),
         (f"{prefix}get_latest", "Fetch the latest resolved EOD bar for an instrument.", get_latest),
+        (
+            f"{prefix}get_latest_batch",
+            "Fetch latest resolved EOD bars for multiple instruments in a single call.",
+            get_latest_batch,
+        ),
+        (
+            f"{prefix}get_points",
+            "Fetch dated scalar points (bond clean_price_pct, yield_pct, fx_rate, etc.) for a series.",
+            get_points,
+        ),
         (f"{prefix}get_fx_rate", "Fetch an FX rate (direct or inverted) on or before a date.", get_fx_rate),
+        (
+            f"{prefix}get_fx_rates",
+            "Fetch multiple FX rates (e.g. ['EUR/USD', 'USD/CAD']) on or before a date in one call.",
+            get_fx_rates,
+        ),
         (
             f"{prefix}get_yield_curve",
             "Fetch all published tenors for a yield curve on or before a date.",

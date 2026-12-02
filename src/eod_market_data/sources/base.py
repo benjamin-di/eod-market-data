@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import io
 import logging
@@ -124,7 +125,7 @@ def http_get_bytes(
     """Fetch HTTPS bytes using pure stdlib urllib with typed errors and secret redaction."""
     if not url.startswith("https://"):
         raise ValidationError("HTTP helper requires an https:// URL")
-    req_headers = {"User-Agent": "eod-market-data/0.2"}
+    req_headers = {"User-Agent": "eod-market-data/0.4", "Accept-Encoding": "gzip"}
     if headers:
         req_headers.update(headers)
     last_exc: Exception | None = None
@@ -132,7 +133,10 @@ def http_get_bytes(
         try:
             req = urllib.request.Request(url, headers=req_headers)
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return resp.read()
+                raw = resp.read()
+                if resp.headers.get("Content-Encoding", "").strip().lower() == "gzip":
+                    return gzip.decompress(raw)
+                return raw
         except urllib.error.HTTPError as exc:
             if exc.code == 429:
                 raise ProviderRateLimitError(f"HTTP 429 rate limited on {url.split('?')[0]}") from None

@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Sequence
-from contextlib import closing
+from collections.abc import Iterator, Sequence
+from contextlib import closing, contextmanager
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
@@ -70,9 +70,17 @@ class ReadStore:
         conn.execute("PRAGMA busy_timeout = 5000")
         return conn
 
-    def source_policy(self, scope: str = "default") -> list[str]:
+    @contextmanager
+    def _use_conn(self, conn: sqlite3.Connection | None) -> Iterator[sqlite3.Connection]:
+        if conn is not None:
+            yield conn
+        else:
+            with closing(self._connect()) as opened:
+                yield opened
+
+    def source_policy(self, scope: str = "default", *, _conn: sqlite3.Connection | None = None) -> list[str]:
         """Return ordered provider preference list for `scope`, falling back to `default`."""
-        with closing(self._connect()) as conn:
+        with self._use_conn(_conn) as conn:
             for candidate in (scope, "default"):
                 row = conn.execute(
                     "SELECT providers_json FROM source_policy WHERE scope = ?",
@@ -104,8 +112,8 @@ class ReadStore:
             for r in rows
         ]
 
-    def get_instrument(self, instrument_id: str) -> Instrument:
-        with closing(self._connect()) as conn:
+    def get_instrument(self, instrument_id: str, *, _conn: sqlite3.Connection | None = None) -> Instrument:
+        with self._use_conn(_conn) as conn:
             row = conn.execute(
                 "SELECT * FROM instruments WHERE instrument_id = ?",
                 (instrument_id,),
@@ -160,13 +168,14 @@ class ReadStore:
         start: date | None = None,
         end: date | None = None,
         provider: str | None = None,
+        _conn: sqlite3.Connection | None = None,
     ) -> list[ResolvedBar]:
         if start and end and start > end:
             raise InvalidRangeError(f"start ({start}) > end ({end})")
-        inst = self.get_instrument(instrument_id)
         s_iso = start.isoformat() if start is not None else None
         e_iso = end.isoformat() if end is not None else None
-        with closing(self._connect()) as conn:
+        with self._use_conn(_conn) as conn:
+            inst = self.get_instrument(instrument_id, _conn=conn)
             rows = conn.execute(
                 """
                 SELECT * FROM eod_bars
@@ -203,8 +212,9 @@ class ReadStore:
         *,
         kind: str | None = None,
         provider: str | None = None,
+        _conn: sqlite3.Connection | None = None,
     ) -> list[CorporateAction]:
-        with closing(self._connect()) as conn:
+        with self._use_conn(_conn) as conn:
             rows = conn.execute(
                 """
                 SELECT * FROM corporate_actions
@@ -238,12 +248,19 @@ class ReadStore:
                 return by_provider[prov]
         return by_provider[sorted(by_provider)[0]]
 
-    def _resolve_actions(self, instrument_id: str, *, providers: Sequence[str] | None = None) -> list[CorporateAction]:
+    def _resolve_actions(
+        self,
+        instrument_id: str,
+        *,
+        providers: Sequence[str] | None = None,
+        _conn: sqlite3.Connection | None = None,
+    ) -> list[CorporateAction]:
         """Deduplicate corporate actions per `(action_date, kind)` using policy or caller preference."""
-        all_actions = self.actions(instrument_id)
-        if not all_actions:
-            return []
-        policy = self.source_policy("corporate_actions")
+        with self._use_conn(_conn) as conn:
+            all_actions = self.actions(instrument_id, _conn=conn)
+            if not all_actions:
+                return []
+            policy = self.source_policy("corporate_actions", _conn=conn)
         order = [*providers, *(p for p in policy if p not in providers)] if providers is not None else policy
         grouped: dict[tuple[date, str], dict[str, CorporateAction]] = {}
         for act in all_actions:
@@ -260,42 +277,61 @@ class ReadStore:
         adjustment: str = "split",
     ) -> list[ResolvedBar]:
         """Resolve canonical EOD bar series for `instrument_id` using policy or caller preference."""
-        raw = self.raw_bars(instrument_id, start=start, end=end)
-        if not raw:
-            return []
-        order = list(providers) if providers is not None else self.source_policy("bars")
-        if providers is not None:
-            allowed = set(order)
-            raw = [b for b in raw if b.provider in allowed]
+        with closing(self._connect()) as conn:
+            raw = self.raw_bars(instrument_id, start=start, end=end, _conn=conn)
             if not raw:
                 return []
+            order = list(providers) if providers is not None else self.source_policy("bars", _conn=conn)
+            if providers is not None:
+                allowed = set(order)
+                raw = [b for b in raw if b.provider in allowed]
+                if not raw:
+                    return []
 
-        by_date: dict[date, dict[str, ResolvedBar]] = {}
-        for bar in raw:
-            by_date.setdefault(bar.trade_date, {})[bar.provider] = bar
+            by_date: dict[date, dict[str, ResolvedBar]] = {}
+            for bar in raw:
+                by_date.setdefault(bar.trade_date, {})[bar.provider] = bar
 
-        resolved = [self._pick_by_preference(by_date[d], order) for d in sorted(by_date)]
-        inst_actions = self._resolve_actions(instrument_id, providers=providers)
+            resolved = [self._pick_by_preference(by_date[d], order) for d in sorted(by_date)]
+            inst_actions = self._resolve_actions(instrument_id, providers=providers, _conn=conn)
         return adjust_bars(resolved, inst_actions, adjustment=adjustment)
 
-    def latest(self, instrument_id: str, *, providers: Sequence[str] | None = None) -> ResolvedBar | None:
-        """Return the latest EOD bar for `instrument_id` without stitching historical adjustment bases."""
-        inst = self.get_instrument(instrument_id)
-        order = list(providers) if providers is not None else self.source_policy("bars")
-        allowed = set(order) if providers is not None else None
-        with closing(self._connect()) as conn:
+    def _latest_on_conn(
+        self,
+        conn: sqlite3.Connection,
+        inst: Instrument,
+        order: Sequence[str],
+        allowed: set[str] | None,
+    ) -> ResolvedBar | None:
+        if allowed is None:
             rows = conn.execute(
                 """
                 SELECT * FROM eod_bars
                 WHERE instrument_id = ?
-                ORDER BY trade_date DESC, provider ASC
+                  AND trade_date = (SELECT MAX(trade_date) FROM eod_bars WHERE instrument_id = ?)
+                ORDER BY provider ASC
                 """,
-                (instrument_id,),
+                (inst.instrument_id, inst.instrument_id),
             ).fetchall()
-        filtered = [r for r in rows if allowed is None or r["provider"] in allowed]
-        if not filtered:
+        else:
+            if not allowed:
+                return None
+            prov_json = json.dumps(sorted(allowed))
+            rows = conn.execute(
+                """
+                SELECT * FROM eod_bars
+                WHERE instrument_id = ?
+                  AND provider IN (SELECT value FROM json_each(?))
+                  AND trade_date = (
+                      SELECT MAX(trade_date) FROM eod_bars
+                      WHERE instrument_id = ? AND provider IN (SELECT value FROM json_each(?))
+                  )
+                ORDER BY provider ASC
+                """,
+                (inst.instrument_id, prov_json, inst.instrument_id, prov_json),
+            ).fetchall()
+        if not rows:
             return None
-        latest_date = filtered[0]["trade_date"]
         by_prov = {
             r["provider"]: ResolvedBar(
                 instrument_id=r["instrument_id"],
@@ -312,10 +348,56 @@ class ReadStore:
                 is_final=bool(r["is_final"]),
                 adjustment_mode="latest",
             )
-            for r in filtered
-            if r["trade_date"] == latest_date
+            for r in rows
         }
         return self._pick_by_preference(by_prov, order)
+
+    def latest(self, instrument_id: str, *, providers: Sequence[str] | None = None) -> ResolvedBar | None:
+        """Return the latest EOD bar for `instrument_id` without stitching historical adjustment bases."""
+        with closing(self._connect()) as conn:
+            inst = self.get_instrument(instrument_id, _conn=conn)
+            order = list(providers) if providers is not None else self.source_policy("bars", _conn=conn)
+            allowed = set(order) if providers is not None else None
+            return self._latest_on_conn(conn, inst, order, allowed)
+
+    def latest_batch(
+        self,
+        instrument_ids: Sequence[str],
+        *,
+        providers: Sequence[str] | None = None,
+    ) -> tuple[dict[str, tuple[Instrument, ResolvedBar | None]], list[str]]:
+        """Fetch latest EOD bars for multiple instruments over a single SQLite connection."""
+        unique_ids = list(dict.fromkeys(instrument_ids))
+        if not unique_ids:
+            return ({}, [])
+        found: dict[str, tuple[Instrument, ResolvedBar | None]] = {}
+        missing: list[str] = []
+        with closing(self._connect()) as conn:
+            order = list(providers) if providers is not None else self.source_policy("bars", _conn=conn)
+            allowed = set(order) if providers is not None else None
+            inst_rows = conn.execute(
+                "SELECT * FROM instruments WHERE instrument_id IN (SELECT value FROM json_each(?))",
+                (json.dumps(unique_ids),),
+            ).fetchall()
+            inst_by_id = {
+                r["instrument_id"]: Instrument(
+                    instrument_id=r["instrument_id"],
+                    kind=r["kind"],
+                    price_unit=r["price_unit"],
+                    currency=r["currency"],
+                    mic=r["mic"],
+                    name=r["name"],
+                    meta=json.loads(r["meta_json"]),
+                )
+                for r in inst_rows
+            }
+            for iid in unique_ids:
+                inst = inst_by_id.get(iid)
+                if inst is None:
+                    missing.append(iid)
+                else:
+                    found[iid] = (inst, self._latest_on_conn(conn, inst, order, allowed))
+        return (found, missing)
 
     def points(
         self,
@@ -325,13 +407,14 @@ class ReadStore:
         start: date | None = None,
         end: date | None = None,
         providers: Sequence[str] | None = None,
+        _conn: sqlite3.Connection | None = None,
     ) -> list[ResolvedPoint]:
         """Resolve canonical dated scalar points for `(series_id, field)`."""
         if start and end and start > end:
             raise InvalidRangeError(f"start ({start}) > end ({end})")
         s_iso = start.isoformat() if start is not None else None
         e_iso = end.isoformat() if end is not None else None
-        with closing(self._connect()) as conn:
+        with self._use_conn(_conn) as conn:
             rows = conn.execute(
                 """
                 SELECT * FROM eod_points
@@ -342,9 +425,9 @@ class ReadStore:
                 """,
                 (series_id, field, s_iso, s_iso, e_iso, e_iso),
             ).fetchall()
-        if not rows:
-            return []
-        order = list(providers) if providers is not None else self.source_policy(field)
+            if not rows:
+                return []
+            order = list(providers) if providers is not None else self.source_policy(field, _conn=conn)
         allowed = set(order) if providers is not None else None
         by_date: dict[date, dict[str, ResolvedPoint]] = {}
         for r in rows:
@@ -369,6 +452,7 @@ class ReadStore:
         *,
         providers: Sequence[str] | None = None,
         max_staleness_days: int = 7,
+        _conn: sqlite3.Connection | None = None,
     ) -> tuple[float, date, str] | None:
         """Return `(units_of_quote_per_1_base, obs_date, provider)` checking direct and inverse pairs."""
         staleness = _validate_staleness(max_staleness_days)
@@ -377,15 +461,36 @@ class ReadStore:
         if base == quote:
             return (1.0, on, "identity")
         floor = on - timedelta(days=staleness)
-        direct = self.points(f"{base}/{quote}", "fx_rate", start=floor, end=on, providers=providers)
-        if direct:
-            pt = direct[-1]
-            return (pt.value, pt.trade_date, pt.provider)
-        inverse = self.points(f"{quote}/{base}", "fx_rate", start=floor, end=on, providers=providers)
-        if inverse:
-            pt = inverse[-1]
-            return (1.0 / pt.value, pt.trade_date, f"{pt.provider} (inverted)")
+        with self._use_conn(_conn) as conn:
+            direct = self.points(f"{base}/{quote}", "fx_rate", start=floor, end=on, providers=providers, _conn=conn)
+            if direct:
+                pt = direct[-1]
+                return (pt.value, pt.trade_date, pt.provider)
+            inverse = self.points(f"{quote}/{base}", "fx_rate", start=floor, end=on, providers=providers, _conn=conn)
+            if inverse:
+                pt = inverse[-1]
+                return (1.0 / pt.value, pt.trade_date, f"{pt.provider} (inverted)")
         return None
+
+    def fx_rates_batch(
+        self,
+        pairs: Sequence[tuple[str, str]],
+        on: date,
+        *,
+        providers: Sequence[str] | None = None,
+        max_staleness_days: int = 7,
+    ) -> dict[tuple[str, str], tuple[float, date, str] | None]:
+        """Resolve multiple FX pairs over a single SQLite connection."""
+        unique_pairs = list(dict.fromkeys((b.strip().upper(), q.strip().upper()) for b, q in pairs))
+        if not unique_pairs:
+            return {}
+        out: dict[tuple[str, str], tuple[float, date, str] | None] = {}
+        with closing(self._connect()) as conn:
+            for base, quote in unique_pairs:
+                out[(base, quote)] = self.fx_rate(
+                    base, quote, on, providers=providers, max_staleness_days=max_staleness_days, _conn=conn
+                )
+        return out
 
     def yield_curve(
         self,

@@ -77,16 +77,32 @@ class ServiceMcpQualityTests(unittest.TestCase):
             self.assertFalse(err["ok"])
             self.assertEqual(err["error"]["code"], "instrument_not_found")
 
-            # MCP register mounts 6 read-only tools with annotations
+            # MCP register mounts 9 read-only tools with annotations
             fake = _FakeMcpServer()
             names = register(fake, svc)
-            self.assertEqual(len(names), 6)
+            self.assertEqual(len(names), 9)
             for name in names:
                 self.assertEqual(fake.tools[name]["annotations"], READ_ONLY_ANNOTATIONS)
 
             fx_resp = fake.tools["eod_get_fx_rate"]["fn"]("USD", "EUR", "2026-09-08")
             self.assertTrue(fx_resp["ok"])
             self.assertAlmostEqual(fx_resp["data"]["rate"], 0.8)
+
+            fx_batch = fake.tools["eod_get_fx_rates"]["fn"](["EUR/USD", "USD/EUR", "GBP/GBP"], "2026-09-08")
+            self.assertTrue(fx_batch["ok"])
+            self.assertAlmostEqual(fx_batch["data"]["rates"]["EUR/USD"]["rate"], 1.25)
+            self.assertAlmostEqual(fx_batch["data"]["rates"]["USD/EUR"]["rate"], 0.8)
+            self.assertAlmostEqual(fx_batch["data"]["rates"]["GBP/GBP"]["rate"], 1.0)
+
+            lat_batch = fake.tools["eod_get_latest_batch"]["fn"](["XLON:DEMO:GBP", "XNAS:ACME", "NO_SUCH"])
+            self.assertTrue(lat_batch["ok"])
+            self.assertAlmostEqual(lat_batch["data"]["items"]["XLON:DEMO:GBP"]["bar"]["close"], 10.5)
+            self.assertAlmostEqual(lat_batch["data"]["items"]["XNAS:ACME"]["bar"]["close"], 102.0)
+            self.assertEqual(lat_batch["data"]["missing"], ["NO_SUCH"])
+
+            pts_resp = fake.tools["eod_get_points"]["fn"]("UST_PAR:10Y", "yield_pct")
+            self.assertTrue(pts_resp["ok"])
+            self.assertAlmostEqual(pts_resp["data"]["points"][0]["value"], 0.0415)
 
             yc_resp = fake.tools["eod_get_yield_curve"]["fn"]("UST_PAR", "2026-09-08")
             self.assertTrue(yc_resp["ok"])

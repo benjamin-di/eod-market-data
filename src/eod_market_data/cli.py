@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -140,27 +141,68 @@ def _cmd_sync(args: argparse.Namespace) -> int:
     selected = set(args.source) if args.source else set(cfg.targets_by_source)
     ro = ReadStore.open(args.db)
 
-    report: dict[str, Any] = {"db": str(db.path), "start": start_d.isoformat(), "end": end_d.isoformat(), "sources": {}}
+    planned: list[tuple[str, Any, list[Any]]] = []
     for src_name in sorted(selected):
         targets = cfg.targets_by_source.get(src_name, ())
         if not targets:
             continue
         source = _builtin_source(src_name, cal)
         tasks = plan_tasks(source, targets, start=start_d, end=end_d, store=ro, calendar=cal, now=now_utc)
+        planned.append((src_name, source, tasks))
+
+    report: dict[str, Any] = {"db": str(db.path), "start": start_d.isoformat(), "end": end_d.isoformat(), "sources": {}}
+    if args.dry_run:
+        for src_name, _source, tasks in planned:
+            report["sources"][src_name] = {
+                "tasks": len(tasks),
+                "bars_upserted": 0,
+                "points_upserted": 0,
+                "dry_run": True,
+            }
+        print(json.dumps(report, indent=2))
+        return 0
+
+    def _fetch_source(source: Any, tasks: list[Any]) -> list[Any]:
+        return [source.fetch(task) for task in tasks]
+
+    runnable = [(src_name, source, tasks) for src_name, source, tasks in planned if tasks]
+    for src_name, _source, tasks in planned:
+        if not tasks:
+            report["sources"][src_name] = {
+                "tasks": 0,
+                "bars_upserted": 0,
+                "points_upserted": 0,
+                "dry_run": False,
+            }
+
+    max_workers = args.workers if args.workers > 0 else min(6, max(1, len(runnable)))
+    fetched_batches: dict[str, tuple[int, list[Any]]] = {}
+    if max_workers <= 1 or len(runnable) <= 1:
+        for src_name, source, tasks in runnable:
+            fetched_batches[src_name] = (len(tasks), _fetch_source(source, tasks))
+    else:
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            future_map = {
+                pool.submit(_fetch_source, source, tasks): (src_name, len(tasks))
+                for src_name, source, tasks in runnable
+            }
+            for fut in as_completed(future_map):
+                src_name, n_tasks = future_map[fut]
+                fetched_batches[src_name] = (n_tasks, fut.result())
+
+    for src_name in sorted(fetched_batches):
+        n_tasks, batches = fetched_batches[src_name]
         bars_n = 0
         points_n = 0
-        for task in tasks:
-            if args.dry_run:
-                continue
-            batch = source.fetch(task)
+        for batch in batches:
             res = db.ingest(batch)
             bars_n += res.bars_upserted
             points_n += res.points_upserted
         report["sources"][src_name] = {
-            "tasks": len(tasks),
+            "tasks": n_tasks,
             "bars_upserted": bars_n,
             "points_upserted": points_n,
-            "dry_run": args.dry_run,
+            "dry_run": False,
         }
     print(json.dumps(report, indent=2))
     return 0
@@ -242,6 +284,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument("--end", default=None, help="End date YYYY-MM-DD.")
     p_sync.add_argument("--lookback-days", type=int, default=30, help="Default lookback window if --start omitted.")
     p_sync.add_argument("--dry-run", action="store_true", help="Plan tasks without fetching or writing.")
+    p_sync.add_argument(
+        "--workers",
+        type=int,
+        default=0,
+        help="Concurrent source fetch workers (0=auto up to 6, 1=sequential).",
+    )
     p_sync.set_defaults(func=_cmd_sync)
 
     p_chk = sub.add_parser("check", help="Run cross-provider reconciliation, jump, staleness, and FX checks.")

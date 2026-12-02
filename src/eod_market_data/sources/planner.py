@@ -6,8 +6,29 @@ from collections.abc import Sequence
 from datetime import UTC, date, datetime, timedelta
 
 from ..calendars import SessionCalendar
+from ..models import POINT_FIELDS
 from ..read import ReadStore
 from .base import FetchTarget, FetchTask, PullSource
+
+
+def _point_series_candidates(tgt: FetchTarget) -> tuple[str, ...]:
+    candidates: list[str] = [tgt.instrument_id]
+    if tgt.instrument_id.startswith("FX:"):
+        candidates.append(tgt.instrument_id[3:])
+    sym = tgt.symbol.strip().upper().replace("=X", "")
+    if "/" in sym and len(sym) == 7:
+        candidates.append(sym)
+    elif len(sym) == 6 and sym.isalpha():
+        candidates.append(f"{sym[:3]}/{sym[3:6]}")
+    return tuple(dict.fromkeys(candidates))
+
+
+def _point_provider_for(source_name: str, tgt: FetchTarget) -> str:
+    if source_name == "boc_yields":
+        return "boc"
+    if source_name == "centralbank" and ":" in tgt.symbol:
+        return tgt.symbol.split(":", 1)[0].strip().lower()
+    return source_name
 
 
 def completed_session_for(mic: str | None, calendar: SessionCalendar, now: datetime) -> date:
@@ -59,13 +80,16 @@ def plan_tasks(
                 }
             except Exception:
                 stored_dates = set()
-            if not stored_dates and source.name in {"twelvedata", "ecb"}:
-                pair = tgt.symbol.replace("=X", "")
-                sid = f"{pair[:3]}/{pair[3:6]}" if "/" not in pair and len(pair) == 6 else pair
-                stored_dates = {
-                    p.trade_date
-                    for p in store.points(sid, "fx_rate", start=start, end=venue_end, providers=[source.name])
-                }
+            if not stored_dates:
+                point_prov = _point_provider_for(source.name, tgt)
+                for sid in _point_series_candidates(tgt):
+                    for fld in POINT_FIELDS:
+                        pts = store.points(sid, fld, start=start, end=venue_end, providers=[point_prov])
+                        if pts:
+                            stored_dates.update(p.trade_date for p in pts)
+                            break
+                    if stored_dates:
+                        break
         gaps = [d for d in expected if d not in stored_dates]
         if gaps:
             missing_by_target.append((effective_tgt, gaps))

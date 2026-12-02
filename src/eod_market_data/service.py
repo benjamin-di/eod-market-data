@@ -176,6 +176,42 @@ class QueryService:
             ),
         }
 
+    def get_latest_batch(
+        self,
+        instrument_ids: Sequence[str],
+        *,
+        providers: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        """Fetch latest resolved EOD bars for up to `max_points` instruments in one query."""
+        ids = [str(i).strip() for i in instrument_ids if str(i).strip()]
+        if len(ids) > self.max_points:
+            raise ValidationError(f"Too many instrument_ids ({len(ids)} > {self.max_points})")
+        found, missing = self.store.latest_batch(ids, providers=providers)
+        items: dict[str, dict[str, Any]] = {}
+        for iid, (inst, bar) in found.items():
+            items[iid] = {
+                "instrument_id": inst.instrument_id,
+                "currency": inst.currency,
+                "price_unit": inst.price_unit,
+                "freshness": bar.trade_date.isoformat() if bar else None,
+                "bar": (
+                    {
+                        "date": bar.trade_date.isoformat(),
+                        "provider": bar.provider,
+                        "basis": bar.basis,
+                        "open": _clean_num(bar.open),
+                        "high": _clean_num(bar.high),
+                        "low": _clean_num(bar.low),
+                        "close": _clean_num(bar.close),
+                        "volume": _clean_num(bar.volume),
+                        "is_final": bar.is_final,
+                    }
+                    if bar
+                    else None
+                ),
+            }
+        return {"items": items, "missing": missing}
+
     def get_points(
         self,
         series_id: str,
@@ -242,6 +278,40 @@ class QueryService:
             "obs_date": obs_date.isoformat(),
             "provider": prov,
         }
+
+    def get_fx_rates(
+        self,
+        pairs: Sequence[str],
+        on: date | str,
+        *,
+        providers: Sequence[str] | None = None,
+        max_staleness_days: int = 7,
+    ) -> dict[str, Any]:
+        """Resolve multiple FX pairs (e.g. `['EUR/USD', 'USD/CAD']`) in one database round-trip."""
+        d = _parse_opt_date(on, "on")
+        if d is None:
+            raise InvalidRangeError("on date is required")
+        if len(pairs) > self.max_points:
+            raise ValidationError(f"Too many FX pairs ({len(pairs)} > {self.max_points})")
+        parsed: list[tuple[str, str]] = []
+        for raw in pairs:
+            s = str(raw).strip().upper()
+            if "/" not in s:
+                raise ValidationError(f"FX pair must be 'BASE/QUOTE', got {raw!r}")
+            b, q = s.split("/", 1)
+            if len(b) != 3 or len(q) != 3 or not b.isalpha() or not q.isalpha():
+                raise ValidationError(f"Invalid FX pair: {raw!r}")
+            parsed.append((b, q))
+        resolved = self.store.fx_rates_batch(parsed, d, providers=providers, max_staleness_days=max_staleness_days)
+        rates: dict[str, dict[str, Any]] = {}
+        for (b, q), found in resolved.items():
+            key = f"{b}/{q}"
+            if found is None:
+                rates[key] = {"rate": None, "obs_date": None, "provider": None}
+            else:
+                rate, obs_date, prov = found
+                rates[key] = {"rate": _clean_num(rate), "obs_date": obs_date.isoformat(), "provider": prov}
+        return {"requested_date": d.isoformat(), "rates": rates}
 
     def get_yield_curve(
         self,
