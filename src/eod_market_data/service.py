@@ -336,6 +336,96 @@ class QueryService:
     def get_coverage(self, instrument_id: str, *, provider: str | None = None) -> dict[str, Any]:
         return self.store.coverage(instrument_id, provider=provider)
 
+    def search(self, query: str, *, kind: str | None = None, limit: int = 20) -> dict[str, Any]:
+        """Search locally stored instruments, identifiers, and point series by name, ticker, ISIN, or alias."""
+        lim = _clamp_limit(limit, maximum=self.max_points)
+        matches = self.store.search(query, kind=kind, limit=lim)
+        return {"query": query, "total": len(matches), "matches": matches}
+
+    def get(
+        self,
+        query: str,
+        *,
+        on: date | str | None = None,
+        providers: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        """Unified read-only lookup across bars, points, FX pairs, and yield curves by ID, ticker, ISIN, or name."""
+        from .models import POINT_FIELDS, InstrumentNotFoundError
+
+        q = query.strip()
+        if not q:
+            raise ValidationError("query must be non-empty")
+        as_of = _parse_opt_date(on, "on") or date.today()
+
+        # 1. Direct FX pair (e.g. "EUR/USD")
+        if "/" in q and len(q) == 7 and q[:3].isalpha() and q[4:].isalpha():
+            fx = self.get_fx_rate(q[:3], q[4:], as_of, providers=providers)
+            if fx["rate"] is not None:
+                return {"status": "ok", "type": "fx", **fx}
+
+        # 2. Direct instrument_id -> latest bar or point series
+        try:
+            inst = self.store.get_instrument(q)
+            bar = self.store.latest(q, providers=providers)
+            if bar is not None:
+                return {"status": "ok", "type": "bar", **self.get_latest(q, providers=providers)}
+            for fld in POINT_FIELDS:
+                sid = q[3:] if q.startswith("FX:") else q
+                pts = self.store.points(sid, fld, providers=providers)
+                if pts:
+                    latest_pt = pts[-1]
+                    return {
+                        "status": "ok",
+                        "type": "point",
+                        "instrument_id": inst.instrument_id,
+                        "series_id": sid,
+                        "field": fld,
+                        "currency": inst.currency,
+                        "date": latest_pt.trade_date.isoformat(),
+                        "value": _clean_num(latest_pt.value),
+                        "provider": latest_pt.provider,
+                    }
+            return {
+                "status": "empty",
+                "instrument_id": inst.instrument_id,
+                "message": "Tracked but no observations yet",
+            }
+        except InstrumentNotFoundError:
+            pass
+
+        # 3. Direct point series_id (e.g. "UST_PAR:10Y", "SWAP_USD:5Y")
+        for fld in POINT_FIELDS:
+            pts = self.store.points(q, fld, providers=providers)
+            if pts:
+                latest_pt = pts[-1]
+                return {
+                    "status": "ok",
+                    "type": "point",
+                    "series_id": q,
+                    "field": fld,
+                    "date": latest_pt.trade_date.isoformat(),
+                    "value": _clean_num(latest_pt.value),
+                    "provider": latest_pt.provider,
+                }
+
+        # 4. Yield curve prefix (e.g. "UST_PAR", "SWAP_USD", "BOE_OIS", "JGB")
+        if ":" not in q and q.replace("_", "").isalnum():
+            yc = self.get_yield_curve(q.upper(), as_of, providers=providers)
+            if yc["tenors"]:
+                return {"status": "ok", "type": "yield_curve", **yc}
+
+        # 5. Tokenized local search fallback
+        matches = self.store.search(q, limit=10)
+        if not matches:
+            return {
+                "status": "not_tracked",
+                "query": q,
+                "hint": f'Not tracked locally yet. Run `eod-data get --db <db> "{q}"`.',
+            }
+        if len(matches) == 1:
+            return self.get(matches[0]["id"], on=as_of, providers=providers)
+        return {"status": "ambiguous", "query": q, "candidates": matches}
+
 
 def execute_safe(fn: Callable[..., dict[str, Any]], *args: Any, **kwargs: Any) -> dict[str, Any]:
     """Run a QueryService method inside a closed JSON error envelope."""

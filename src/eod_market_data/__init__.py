@@ -34,7 +34,7 @@ from .models import (
 from .read import ReadStore
 from .service import QueryService
 
-__version__ = "0.6.1"
+__version__ = "0.7.0"
 
 __all__ = [
     "ADJUSTMENT_BASES",

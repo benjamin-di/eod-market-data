@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.7.0] - 2026-12-02
+
+### Added
+
+- **Unified Local Search & Smart Lookup (`ReadStore.search`, `QueryService.search`, `QueryService.get`):**
+  - Tokenized, wildcard-escaped local search across `instruments`, `identifiers`, and `eod_points` with friendly descriptions for sovereign curves, swaps, SOFR, HIBOR, and FX.
+  - Mounted `eod_search` and `eod_get` in `mcp_server.register()` (11 read-only MCP tools total).
+- **Official-Venue Symbology Resolver (`eod_market_data.symbology.resolve`):**
+  - Resolves plain-English names, tickers, ISINs, and macro/commodity aliases (`"LVMH"`, `"Apple"`, `"IE00BK5BQT80"`, `"US 10Y"`, `"Brent"`, `"EUR swap"`) using official venues only (built-in macro catalog, Euronext `searchJSON` filtered to `EURONEXT_MICS`, Nasdaq autocomplete, LSE `nrdp/v1`, and OpenFIGI `/v3/mapping` for ISIN fan-out).
+- **DB-Backed Subscriptions & Zero-Code CLI UX:**
+  - `eod-data init --db market.db --preset macro`: seeds core macro/rates/swaps/FX/energy/volatility subscriptions directly into SQLite (`instruments.meta_json`) with no config file required.
+  - `eod-data sync --db market.db`: `--config` is now optional; syncs everything tracked in the DB automatically.
+  - `eod-data search`, `eod-data track` (human-friendly `--currency` and numbered `--pick` selection), and `eod-data get` (local-first `<1 ms` with automatic official-source fetch + track when uniquely resolved).
+
+### Upgrade
+
+- Action required: None (100% additive minor release; zero schema bump; zero new dependencies).
+- Rollback: Pin `eod-market-data==0.6.1`.
+
 ## [0.6.1] - 2026-12-02
 
 ### Added

@@ -48,6 +48,10 @@ def load_config(path: str | Path) -> SyncConfig:
     for row in raw.get("instruments") or []:
         if not isinstance(row, dict):
             raise ValidationError("Each instrument entry must be a mapping")
+        meta = dict(row.get("meta") or {})
+        if row.get("sources"):
+            meta.setdefault("sources", dict(row["sources"]))
+            meta.setdefault("tracked", True)
         inst = Instrument(
             instrument_id=str(row["instrument_id"]),
             kind=str(row.get("kind") or "equity"),
@@ -55,7 +59,7 @@ def load_config(path: str | Path) -> SyncConfig:
             currency=str(row.get("currency") or ""),
             mic=row.get("mic"),
             name=str(row.get("name") or ""),
-            meta=dict(row.get("meta") or {}),
+            meta=meta,
         )
         instruments.append(inst)
         for ident in row.get("identifiers") or []:

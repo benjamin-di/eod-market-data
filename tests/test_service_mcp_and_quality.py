@@ -77,10 +77,10 @@ class ServiceMcpQualityTests(unittest.TestCase):
             self.assertFalse(err["ok"])
             self.assertEqual(err["error"]["code"], "instrument_not_found")
 
-            # MCP register mounts 9 read-only tools with annotations
+            # MCP register mounts 11 read-only tools with annotations
             fake = _FakeMcpServer()
             names = register(fake, svc)
-            self.assertEqual(len(names), 9)
+            self.assertEqual(len(names), 11)
             for name in names:
                 self.assertEqual(fake.tools[name]["annotations"], READ_ONLY_ANNOTATIONS)
 

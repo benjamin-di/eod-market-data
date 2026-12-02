@@ -595,3 +595,100 @@ class ReadStore:
             "max_bar_date": bar_row["max_d"],
             "providers": providers,
         }
+
+    def search(
+        self,
+        query: str,
+        *,
+        kind: str | None = None,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        """Tokenized, wildcard-escaped local search across instruments, identifiers, and eod_points."""
+        import re
+
+        from .symbology import SERIES_PREFIX_DESCRIPTIONS
+
+        tokens = [t for t in re.split(r"[\s]+", query.strip().lower()) if t]
+        if not tokens:
+            return []
+
+        results: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        with closing(self._connect()) as conn:
+            # 1. Search instruments + identifiers
+            inst_rows = conn.execute(
+                """
+                SELECT i.instrument_id, i.kind, i.price_unit, i.currency, i.mic, i.name,
+                       GROUP_CONCAT(id.scheme || ':' || id.value, ' ') AS idents,
+                       MIN(b.trade_date) AS min_d, MAX(b.trade_date) AS max_d
+                FROM instruments i
+                LEFT JOIN identifiers id ON id.instrument_id = i.instrument_id
+                LEFT JOIN eod_bars b ON b.instrument_id = i.instrument_id
+                WHERE (? IS NULL OR i.kind = ?)
+                GROUP BY i.instrument_id
+                ORDER BY i.instrument_id
+                """,
+                (kind, kind),
+            ).fetchall()
+            for r in inst_rows:
+                iid = r["instrument_id"]
+                desc = next((d for pfx, d in SERIES_PREFIX_DESCRIPTIONS.items() if iid.startswith(pfx)), "")
+                hay = " ".join(
+                    [iid, r["name"] or "", r["idents"] or "", r["currency"] or "", r["mic"] or "", desc]
+                ).lower()
+                if all(tok in hay for tok in tokens):
+                    seen_ids.add(iid)
+                    results.append(
+                        {
+                            "id": iid,
+                            "record_type": "instrument",
+                            "kind": r["kind"],
+                            "name": r["name"] or desc or iid,
+                            "currency": r["currency"],
+                            "mic": r["mic"],
+                            "price_unit": r["price_unit"],
+                            "min_date": r["min_d"],
+                            "max_date": r["max_d"],
+                        }
+                    )
+                    if len(results) >= limit:
+                        return results
+
+            # 2. Search distinct eod_points series not already matched above
+            if kind is None or kind in {"rate", "fx", "bond"}:
+                first_like = f"%{_escape_like(tokens[0])}%"
+                pt_rows = conn.execute(
+                    """
+                    SELECT series_id, field, MIN(trade_date) AS min_d, MAX(trade_date) AS max_d
+                    FROM eod_points
+                    GROUP BY series_id, field
+                    ORDER BY series_id
+                    """
+                ).fetchall()
+                _ = first_like  # full distinct series set is small (hundreds); match tokens + friendly descriptions
+                for r in pt_rows:
+                    sid = r["series_id"]
+                    if sid in seen_ids:
+                        continue
+                    desc = next((d for pfx, d in SERIES_PREFIX_DESCRIPTIONS.items() if sid.startswith(pfx)), "")
+                    if not desc and r["field"] == "fx_rate":
+                        desc = f"FX Rate {sid}"
+                    hay = f"{sid} {r['field']} {desc}".lower()
+                    if all(tok in hay for tok in tokens):
+                        seen_ids.add(sid)
+                        results.append(
+                            {
+                                "id": sid,
+                                "record_type": "point",
+                                "kind": "fx" if r["field"] == "fx_rate" else "rate",
+                                "field": r["field"],
+                                "name": desc or sid,
+                                "currency": "",
+                                "mic": None,
+                                "min_date": r["min_d"],
+                                "max_date": r["max_d"],
+                            }
+                        )
+                        if len(results) >= limit:
+                            return results
+        return results
