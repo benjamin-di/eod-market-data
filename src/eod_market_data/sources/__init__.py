@@ -1,37 +1,62 @@
 """Unified pull/bulk market-data sources (stdlib core + optional extras)."""
 
+from .b3 import B3CotahistSource, parse_b3_cotahist
+from .bankofcanada import BankOfCanadaSource, parse_boc_fx, parse_boc_yields
 from .base import FetchTarget, FetchTask, PullSource, RateLimiter, http_get_bytes, sha256_bytes
-from .centralbank import CentralBankFxSource, parse_ecb_fx_observations
+from .cboe import CboeIndexSource, parse_cboe_index_csv
+from .centralbank import CentralBankFxSource, CentralBankSeriesSource, parse_ecb_fx_observations
 from .euronext import EuronextSource, parse_euronext_csv
 from .hkex import HkexSource, parse_hkex_dayquot
+from .hkex_futures import HkexFuturesSource, parse_hkex_futures_report
+from .india_udiff import IndiaUdiffSource, parse_india_udiff_csv
 from .lse import LseSource, parse_lse_close
 from .nasdaq import NasdaqSource, parse_nasdaq_historical
+from .nyfed import NyFedRatesSource, parse_nyfed_rates
 from .planner import completed_session_for, plan_tasks
+from .taiwan import TaifexSource, TwseSource, parse_taifex_futures_csv, parse_twse_day_all_csv
 from .treasury import TreasurySource, parse_treasury_csv
 from .twelvedata import TwelveDataFxSource, parse_twelvedata_bars, parse_twelvedata_fx
 
 __all__ = [
+    "B3CotahistSource",
+    "BankOfCanadaSource",
+    "CboeIndexSource",
     "CentralBankFxSource",
+    "CentralBankSeriesSource",
     "EuronextSource",
     "FetchTarget",
     "FetchTask",
+    "HkexFuturesSource",
     "HkexSource",
+    "IndiaUdiffSource",
     "LseSource",
     "NasdaqSource",
+    "NyFedRatesSource",
     "PullSource",
     "RateLimiter",
+    "TaifexSource",
     "TreasurySource",
     "TwelveDataFxSource",
+    "TwseSource",
     "completed_session_for",
     "http_get_bytes",
+    "parse_b3_cotahist",
+    "parse_boc_fx",
+    "parse_boc_yields",
+    "parse_cboe_index_csv",
     "parse_ecb_fx_observations",
     "parse_euronext_csv",
     "parse_hkex_dayquot",
+    "parse_hkex_futures_report",
+    "parse_india_udiff_csv",
     "parse_lse_close",
     "parse_nasdaq_historical",
+    "parse_nyfed_rates",
+    "parse_taifex_futures_csv",
     "parse_treasury_csv",
     "parse_twelvedata_bars",
     "parse_twelvedata_fx",
+    "parse_twse_day_all_csv",
     "plan_tasks",
     "sha256_bytes",
 ]

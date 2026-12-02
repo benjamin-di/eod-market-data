@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from datetime import date
+from datetime import date, datetime
 from typing import Any
 
-from ..models import Batch, Point, ProviderUnavailableError, ValidationError
+from ..models import Batch, Point, ProviderSchemaError, ProviderUnavailableError, ValidationError
 from .base import FetchTask
 
 
@@ -96,4 +96,75 @@ class CentralBankFxSource:
                 provider=self.name,
             )
             pts.extend(batch.points)
+        return Batch(source=self.name, points=tuple(pts))
+
+
+class CentralBankSeriesSource:
+    """Generic centralbank-data PullSource for any ECB/BoE/Bundesbank/SNB/Riksbank/Norges/BIS FX or yield series."""
+
+    name = "centralbank"
+    basis = "unadjusted"
+    granularity = "symbol_range"
+
+    def __init__(self, *, service: Any | None = None) -> None:
+        self._service = service
+
+    def _get_service(self) -> Any:
+        if self._service is not None:
+            return self._service
+        try:
+            from centralbank_data import CentralBankService  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise ProviderUnavailableError(
+                'centralbank-data is not installed; install with `pip install "eod-market-data[centralbank]"`'
+            ) from exc
+        self._service = CentralBankService()
+        return self._service
+
+    def fetch(self, task: FetchTask) -> Batch:
+        svc = self._get_service()
+        pts: list[Point] = []
+        for tgt in task.targets:
+            cb_series_id = tgt.symbol.strip()
+            field = str(tgt.config.get("field") or "yield_pct")
+            scale = float(tgt.config.get("scale", 0.01 if field == "yield_pct" else 1.0))
+            provider_slug = cb_series_id.split(":", 1)[0].lower() if ":" in cb_series_id else self.name
+            res = svc.get_series(cb_series_id, start=task.start_date.isoformat(), end=task.end_date.isoformat())
+            items = getattr(res, "observations", res)
+            for item in items:
+                if isinstance(item, dict):
+                    d_val = item.get("date") or item.get("period")
+                    v_val = item.get("value")
+                else:
+                    d_val = getattr(item, "date", None) or getattr(item, "period", None)
+                    v_val = getattr(item, "value", None)
+                if d_val is None or v_val is None:
+                    continue
+                try:
+                    if isinstance(d_val, datetime):
+                        d = d_val.date()
+                    elif isinstance(d_val, date):
+                        d = d_val
+                    else:
+                        d = date.fromisoformat(str(d_val).strip()[:10])
+                    num_val = float(v_val) * scale
+                except (TypeError, ValueError) as exc:
+                    raise ProviderSchemaError(
+                        f"Invalid centralbank-data observation ({d_val!r}, {v_val!r}) for {cb_series_id}"
+                    ) from exc
+                if not (task.start_date <= d <= task.end_date):
+                    continue
+                pts.append(
+                    Point(
+                        series_id=tgt.instrument_id,
+                        trade_date=d,
+                        provider=provider_slug,
+                        field=field,
+                        value=num_val,
+                    )
+                )
+        if not pts:
+            raise ProviderSchemaError(
+                f"centralbank-data returned no observations in {task.start_date}..{task.end_date}"
+            )
         return Batch(source=self.name, points=tuple(pts))

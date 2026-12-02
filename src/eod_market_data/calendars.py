@@ -27,6 +27,12 @@ VENUE_CLOSE_TIMES: dict[str, tuple[str | tzinfo, time]] = {
     "XTSE": ("America/Toronto", time(16, 0)),
     "XASX": ("Australia/Sydney", time(16, 0)),
     "XKRX": (timezone(timedelta(hours=9)), time(15, 30)),
+    "XNSE": (timezone(timedelta(hours=5, minutes=30)), time(15, 30)),
+    "XBOM": (timezone(timedelta(hours=5, minutes=30)), time(15, 30)),
+    "XTAI": (timezone(timedelta(hours=8)), time(13, 30)),
+    "XTAF": (timezone(timedelta(hours=8)), time(13, 45)),
+    "XHKF": (timezone(timedelta(hours=8)), time(16, 30)),
+    "BVMF": ("America/Sao_Paulo", time(17, 0)),
 }
 
 
@@ -71,11 +77,21 @@ class WeekdaySessionCalendar:
         return out
 
 
+_MIC_ALIASES: dict[str, str] = {
+    "XNSE": "XBOM",
+    "XTAF": "XTAI",
+    "XHKF": "XHKG",
+}
+
+_DERIVATIVE_CLOSE_OVERRIDES: frozenset[str] = frozenset({"XTAF", "XHKF"})
+
+
 class ExchangeCalendarsAdapter:
     """Holiday- and DST-exact SessionCalendar backed by optional `exchange-calendars`."""
 
     def __init__(self) -> None:
         self._cals: dict[str, object] = {}
+        self._fallback = WeekdaySessionCalendar()
         self._registered = False
 
     def _get_cal(self, mic: str):
@@ -86,31 +102,49 @@ class ExchangeCalendarsAdapter:
 
             legacy_cal._register_athens()
             self._registered = True
-        code = mic.upper()
+        code = _MIC_ALIASES.get(mic.upper(), mic.upper())
         if code not in self._cals:
-            self._cals[code] = xcals.get_calendar(code)
+            try:
+                self._cals[code] = xcals.get_calendar(code)
+            except Exception:
+                self._cals[code] = None
         return self._cals[code]
 
     def is_session(self, mic: str, d: date) -> bool:
         import pandas as pd
 
-        return bool(self._get_cal(mic).is_session(pd.Timestamp(d)))
+        cal = self._get_cal(mic)
+        if cal is None:
+            return self._fallback.is_session(mic, d)
+        return bool(cal.is_session(pd.Timestamp(d)))
 
     def session_close_utc(self, mic: str, d: date) -> datetime:
         import pandas as pd
 
-        return self._get_cal(mic).session_close(pd.Timestamp(d)).to_pydatetime()
+        upper = mic.upper()
+        if upper in _DERIVATIVE_CLOSE_OVERRIDES:
+            return self._fallback.session_close_utc(upper, d)
+        cal = self._get_cal(upper)
+        if cal is None:
+            return self._fallback.session_close_utc(upper, d)
+        return cal.session_close(pd.Timestamp(d)).to_pydatetime()
 
     def expected_session(self, mic: str, today: date) -> date:
         import pandas as pd
 
-        prev = self._get_cal(mic).date_to_session(pd.Timestamp(today - timedelta(days=1)), direction="previous")
+        cal = self._get_cal(mic)
+        if cal is None:
+            return self._fallback.expected_session(mic, today)
+        prev = cal.date_to_session(pd.Timestamp(today - timedelta(days=1)), direction="previous")
         return prev.date()
 
     def sessions_in_range(self, mic: str, start: date, end: date) -> list[date]:
         import pandas as pd
 
-        idx = self._get_cal(mic).sessions_in_range(pd.Timestamp(start), pd.Timestamp(end))
+        cal = self._get_cal(mic)
+        if cal is None:
+            return self._fallback.sessions_in_range(mic, start, end)
+        idx = cal.sessions_in_range(pd.Timestamp(start), pd.Timestamp(end))
         return [ts.date() for ts in idx]
 
 

@@ -3,16 +3,25 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import logging
 import time
 import urllib.error
 import urllib.request
+import zipfile
+import zlib
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import date
 from typing import Any, Literal, Protocol, runtime_checkable
 
-from ..models import Batch, ProviderRateLimitError, ProviderUnavailableError, ValidationError
+from ..models import (
+    Batch,
+    ProviderRateLimitError,
+    ProviderSchemaError,
+    ProviderUnavailableError,
+    ValidationError,
+)
 
 log = logging.getLogger(__name__)
 
@@ -79,6 +88,29 @@ class RateLimiter:
 
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def unzip_single_text(raw: bytes, *, max_bytes: int = 64 * 1024 * 1024, encoding: str = "utf-8-sig") -> str:
+    """Safely extract the first non-directory payload from a ZIP archive with a strict byte cap."""
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(raw))
+    except zipfile.BadZipFile as exc:
+        raise ProviderSchemaError(f"Invalid ZIP archive: {exc}") from exc
+    with zf:
+        entries = [info for info in zf.infolist() if not info.is_dir() and not info.filename.startswith("__MACOSX/")]
+        if not entries:
+            raise ProviderSchemaError("ZIP archive contains no data files")
+        entry = entries[0]
+        if entry.file_size > max_bytes:
+            raise ProviderSchemaError(f"ZIP entry {entry.filename!r} exceeds max_bytes ({max_bytes})")
+        try:
+            with zf.open(entry) as handle:
+                data = handle.read(max_bytes + 1)
+        except (zipfile.BadZipFile, zlib.error, EOFError, RuntimeError) as exc:
+            raise ProviderSchemaError(f"Corrupt or unreadable ZIP entry {entry.filename!r}: {exc}") from exc
+        if len(data) > max_bytes:
+            raise ProviderSchemaError(f"ZIP entry {entry.filename!r} uncompressed payload exceeds max_bytes")
+        return data.decode(encoding, "replace")
 
 
 def http_get_bytes(

@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.3.0] - 2026-12-02
+
+### Added
+
+- **Official Bonds, Rates, FX, & Volatility sources (zero-key stdlib):**
+  - **Euronext Bonds:** `EuronextSource` supports `price_unit="pct_of_par"`, writing official clean prices (`clean_price_pct`) into `eod_points`.
+  - **NY Fed Reference Rates (`nyfed`):** Official `SOFR`, `EFFR`, `OBFR`, `BGCR`, `TGCR` JSON source.
+  - **Bank of Canada Valet (`boc`, `boc_yields`):** Official 26-currency daily FX and CAD sovereign bond yields.
+  - **Generic `CentralBankSeriesSource` (`centralbank`):** Supports any `centralbank-data` FX or sovereign yield series (ECB YC, BoE, Bundesbank, SNB, Riksbank, Norges Bank, BIS).
+  - **Cboe Volatility Indices (`cboe`):** Official `VIX`, `VXN`, `SKEW`, `VVIX` daily history CSV.
+- **Official Bulk Global Exchange Sources (Stocks & Futures, `venue_date`):**
+  - **India UDiFF BhavCopy (`nse_cm`, `bse_cm`, `nse_fo`):** Single SEBI UDiFF parser covering NSE equities, BSE equities, and NSE F&O futures.
+  - **B3 Brazil (`b3`):** Official COTAHIST daily fixed-width ZIP bulk source.
+  - **Taiwan (`twse`, `taifex`):** Official TWSE equities bulk CSV and TAIFEX daily futures CSV.
+  - **HKEX Derivatives (`hkex_futures`):** Official `XHKF` Daily Market Report (`hsif`, `hhif`, `htif` settlement + day-session OHLCV).
+
+### Upgrade
+
+- Action required: None (100% additive; core `dependencies = []` unchanged).
+- Rollback: Pin `eod-market-data==0.2.2`.
+
 ## [0.2.2] - 2026-12-02
 
 ### Added

@@ -76,6 +76,7 @@ def load_config(path: str | Path) -> SyncConfig:
                 cfg = {k: v for k, v in src_spec.items() if k != "symbol"}
             else:
                 raise ValidationError(f"Invalid source mapping for {inst.instrument_id}.{src_name}")
+            cfg.setdefault("price_unit", inst.price_unit)
             targets_by_source.setdefault(str(src_name), []).append(
                 FetchTarget(
                     instrument_id=inst.instrument_id,

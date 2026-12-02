@@ -10,7 +10,7 @@ from datetime import UTC, date, datetime, timedelta
 from urllib.parse import urlencode
 
 from ..calendars import SessionCalendar, WeekdaySessionCalendar
-from ..models import Bar, Batch, ProviderSchemaError, ValidationError
+from ..models import Bar, Batch, Point, ProviderSchemaError, ValidationError
 from .base import FetchTask, http_get_bytes, sha256_bytes
 
 EURONEXT_MICS = frozenset({"XPAR", "XAMS", "XBRU", "XLIS", "XMIL", "XDUB", "XOSL", "XATH"})
@@ -40,11 +40,14 @@ def parse_euronext_csv(
     mic: str,
     start: date,
     end: date,
+    price_unit: str = "currency",
     calendar: SessionCalendar | None = None,
     now: datetime | None = None,
     payload_sha256: str = "",
 ) -> Batch:
-    """Parse Euronext semicolon-delimited historical CSV with strict ISIN, range, and cutoff checks."""
+    """Parse Euronext semicolon CSV for equities (`eod_bars`) or bonds (`pct_of_par` -> `eod_points`)."""
+    if price_unit not in {"currency", "pct_of_par"}:
+        raise ValidationError(f"Unsupported Euronext price_unit: {price_unit!r}")
     clean = text.lstrip("\ufeff")
     lines = [ln for ln in clean.splitlines() if ln.strip()]
     if len(lines) < 4:
@@ -60,6 +63,7 @@ def parse_euronext_csv(
     cal = calendar or WeekdaySessionCalendar()
     now_utc = now or datetime.now(UTC)
     bars: list[Bar] = []
+    points: list[Point] = []
 
     for row in reader:
         raw_date = (row.get("Date") or "").strip()
@@ -76,13 +80,24 @@ def parse_euronext_csv(
         close = _parse_num(row.get("Close"))
         high = _parse_num(row.get("High"))
         low = _parse_num(row.get("Low"))
+        if not (low <= close <= high):
+            raise ProviderSchemaError(f"Euronext close {close} outside [{low}, {high}] on {d}")
+        if price_unit == "pct_of_par":
+            points.append(
+                Point(
+                    series_id=instrument_id,
+                    trade_date=d,
+                    provider="euronext",
+                    field="clean_price_pct",
+                    value=close,
+                )
+            )
+            continue
         open_raw = (row.get("Open") or "").strip()
         open_val = _parse_num(open_raw) if open_raw and open_raw != "-" else None
         vol = _parse_num(row.get("Number of Shares"), allow_zero=True)
         if vol != int(vol):
             raise ProviderSchemaError(f"Non-integer Euronext share volume: {vol}")
-        if not (low <= close <= high):
-            raise ProviderSchemaError(f"Euronext close {close} outside [{low}, {high}] on {d}")
         bars.append(
             Bar(
                 instrument_id=instrument_id,
@@ -97,10 +112,11 @@ def parse_euronext_csv(
             )
         )
 
-    if not bars:
+    if not bars and not points:
         raise ProviderSchemaError(f"Euronext CSV returned no completed sessions for {isin}-{mic} in {start}..{end}")
     bars.sort(key=lambda b: b.trade_date)
-    return Batch(source="euronext", bars=tuple(bars), payload_sha256=payload_sha256)
+    points.sort(key=lambda p: p.trade_date)
+    return Batch(source="euronext", bars=tuple(bars), points=tuple(points), payload_sha256=payload_sha256)
 
 
 class EuronextSource:
@@ -116,6 +132,7 @@ class EuronextSource:
 
     def fetch(self, task: FetchTask) -> Batch:
         bars: list[Bar] = []
+        points: list[Point] = []
         last_hash = ""
         for tgt in task.targets:
             isin = str(tgt.config.get("isin") or tgt.symbol.split("-")[0]).strip().upper()
@@ -153,8 +170,10 @@ class EuronextSource:
                 mic=mic,
                 start=task.start_date,
                 end=task.end_date,
+                price_unit=str(tgt.config.get("price_unit", "currency")),
                 calendar=self.calendar,
                 payload_sha256=last_hash,
             )
             bars.extend(batch.bars)
-        return Batch(source=self.name, bars=tuple(bars), payload_sha256=last_hash)
+            points.extend(batch.points)
+        return Batch(source=self.name, bars=tuple(bars), points=tuple(points), payload_sha256=last_hash)

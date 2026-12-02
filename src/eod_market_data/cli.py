@@ -18,13 +18,22 @@ from .models import Batch, MarketDataError
 from .quality import check_db
 from .read import ReadStore
 from .sources import (
+    B3CotahistSource,
+    BankOfCanadaSource,
+    CboeIndexSource,
     CentralBankFxSource,
+    CentralBankSeriesSource,
     EuronextSource,
+    HkexFuturesSource,
     HkexSource,
+    IndiaUdiffSource,
     LseSource,
     NasdaqSource,
+    NyFedRatesSource,
+    TaifexSource,
     TreasurySource,
     TwelveDataFxSource,
+    TwseSource,
     plan_tasks,
 )
 
@@ -36,14 +45,34 @@ def _builtin_source(name: str, calendar: Any) -> Any:
         return EuronextSource(calendar=calendar)
     if name == "hkex":
         return HkexSource(calendar=calendar)
+    if name == "hkex_futures":
+        return HkexFuturesSource()
     if name == "nasdaq":
         return NasdaqSource(calendar=calendar)
     if name == "treasury":
         return TreasurySource()
+    if name == "nyfed":
+        return NyFedRatesSource()
+    if name == "boc":
+        return BankOfCanadaSource(mode="fx")
+    if name == "boc_yields":
+        return BankOfCanadaSource(mode="yields")
+    if name == "cboe":
+        return CboeIndexSource()
+    if name in {"nse_cm", "bse_cm", "nse_fo"}:
+        return IndiaUdiffSource(venue=name)
+    if name == "b3":
+        return B3CotahistSource()
+    if name == "twse":
+        return TwseSource()
+    if name == "taifex":
+        return TaifexSource()
     if name == "twelvedata":
         return TwelveDataFxSource()
     if name == "ecb":
         return CentralBankFxSource()
+    if name == "centralbank":
+        return CentralBankSeriesSource()
     if name == "yfinance":
         from .sources.yfinance import YFinanceSource
 

@@ -10,14 +10,10 @@ Zero-dependency Python 3.11+ EOD market-data SQLite foundation, official exchang
   - **One write door:** `MarketDB.ingest(Batch)` — transactional, idempotent, lineage-tracked (`ingest_runs`), usable by pull sources, bulk dumps, pushed broker files, async scrapers, and MCP hosts alike.
   - **Two open modes:** `ReadStore.open(path)` for live WAL databases (`mode=ro`) and `ReadStore.open_snapshot(path)` (`immutable=1`) for `VACUUM INTO` snapshots exported via `MarketDB.export_snapshot()`.
 - **Official & optional sources (`eod_market_data.sources`):**
-  - `lse`: official LSE native closes (`XLON`, unadjusted, `GBX -> GBP`, `volume=None`).
-  - `euronext`: official Euronext CSV (`XPAR`, `XAMS`, `XBRU`, `XLIS`, `XMIL`, `XDUB`, `XOSL`, ISIN-verified).
-  - `hkex`: official HKEX Daily Quotations bulk (`XHKG`, `venue_date` granularity — 1 fetch for all tracked symbols).
-  - `nasdaq`: official Nasdaq historical JSON covering both Nasdaq (`XNAS`) and NYSE (`XNYS`) equities.
-  - `treasury`: official US Treasury par-yield curve CSV (all published tenors into `eod_points`).
-  - `twelvedata`: instance-scoped rate-limited FX & equity source.
-  - `ecb` (`[centralbank]`): official 16:00 CET ECB FX reference rates via `centralbank-data>=0.8.1`.
-  - `yfinance` (`[yfinance]`): optional Yahoo Finance OHLCV + splits + dividends source.
+  - **Equities & ETFs:** `lse` (`XLON`), `euronext` (`XPAR`/`XAMS`/`XBRU`/`XLIS`/`XMIL`/`XDUB`/`XOSL`), `hkex` (`XHKG` bulk), `nasdaq` (`XNAS`/`XNYS`), `nse_cm` (`XNSE` UDiFF bulk), `bse_cm` (`XBOM` UDiFF bulk), `twse` (`XTAI` bulk), `b3` (`BVMF` COTAHIST bulk).
+  - **Bonds & Rates:** `euronext` bonds (`pct_of_par` -> `clean_price_pct`), `treasury` (US par-yield curve), `nyfed` (`SOFR`/`EFFR`/`OBFR`/`BGCR`/`TGCR`), `boc_yields` (Bank of Canada sovereign yields), `centralbank` (`[centralbank]` — ECB yield curves, BoE, Bundesbank, SNB, Riksbank, Norges Bank, BIS).
+  - **Futures & Volatility:** `nse_fo` (`XNSE` UDiFF F&O bulk), `hkex_futures` (`XHKF` HSI/HSCEI/HSTECH), `taifex` (`XTAF` TX/MTX), `cboe` (`VIX`/`VXN`/`SKEW`/`VVIX`).
+  - **FX & Optional Aggregators:** `ecb` (`[centralbank]`), `boc` (Bank of Canada 26 CAD pairs), `twelvedata` (keyed), `yfinance` (`[yfinance]`).
 - **Serving & MCP-as-a-library (`QueryService` & `mcp_server.register`):** Bounded, JSON-safe, closed-error-envelope query facade mountable onto any MCP server via `register(server, service)`.
 
 ## Installation
