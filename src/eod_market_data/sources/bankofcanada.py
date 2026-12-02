@@ -8,7 +8,7 @@ import re
 from datetime import date
 from urllib.parse import urlencode
 
-from ..models import Batch, Point, ProviderSchemaError, ValidationError
+from ..models import Bar, Batch, Point, ProviderSchemaError, ValidationError
 from .base import FetchTask, http_get_bytes, sha256_bytes
 
 _FX_KEY_RE = re.compile(r"^FX([A-Z]{3})CAD$")
@@ -143,22 +143,81 @@ def parse_boc_yields(
     return Batch(source="boc", points=tuple(points), payload_sha256=payload_sha256)
 
 
+_BOC_BCPI_MAP: dict[str, str] = {
+    "W.BCPI": "BCPI:TOTAL",
+    "W.BCNE": "BCPI:EX_ENERGY",
+    "W.ENER": "BCPI:ENERGY",
+    "W.MTLS": "BCPI:METALS",
+    "W.FOPR": "BCPI:FORESTRY",
+    "W.AGRI": "BCPI:AGRICULTURE",
+    "W.FISH": "BCPI:FISHERIES",
+}
+
+
+def parse_boc_bcpi(
+    payload: dict,
+    *,
+    start: date | None = None,
+    end: date | None = None,
+    payload_sha256: str = "",
+) -> Batch:
+    """Parse Bank of Canada Valet `BCPI_WEEKLY` JSON into `eod_bars` (`basis='unadjusted'`)."""
+    obs_list = payload.get("observations") if isinstance(payload, dict) else None
+    if not isinstance(obs_list, list):
+        raise ProviderSchemaError("Bank of Canada BCPI payload missing observations list")
+    bars: list[Bar] = []
+    for row in obs_list:
+        if not isinstance(row, dict) or "d" not in row:
+            continue
+        try:
+            d = date.fromisoformat(str(row["d"])[:10])
+        except ValueError as exc:
+            raise ProviderSchemaError(f"Invalid Bank of Canada date: {row.get('d')!r}") from exc
+        if start and d < start:
+            continue
+        if end and d > end:
+            continue
+        for key, series_id in _BOC_BCPI_MAP.items():
+            entry = row.get(key)
+            if not isinstance(entry, dict):
+                continue
+            raw_v = entry.get("v")
+            if raw_v is None or raw_v == "":
+                continue
+            val = float(raw_v)
+            if math.isfinite(val) and val > 0:
+                bars.append(
+                    Bar(
+                        instrument_id=series_id,
+                        trade_date=d,
+                        provider="boc",
+                        close=val,
+                        volume=None,
+                        basis="unadjusted",
+                    )
+                )
+    if not bars:
+        raise ProviderSchemaError("Bank of Canada BCPI returned no observations")
+    return Batch(source="boc", bars=tuple(bars), payload_sha256=payload_sha256)
+
+
 class BankOfCanadaSource:
-    """Official Bank of Canada Valet PullSource (`FX_RATES_DAILY` and `bond_yields_all`)."""
+    """Official Bank of Canada Valet PullSource (`fx`, `yields`, or `bcpi` commodity indices)."""
 
     name = "boc"
     basis = "unadjusted"
     granularity = "symbol_batch"
 
     def __init__(self, *, mode: str = "fx", curve_id: str = "BOC_PAR", get_bytes=http_get_bytes) -> None:
-        if mode not in {"fx", "yields"}:
+        if mode not in {"fx", "yields", "bcpi"}:
             raise ValidationError(f"Unsupported BankOfCanadaSource mode: {mode!r}")
         self.mode = mode
         self.curve_id = curve_id
         self._get_bytes = get_bytes
 
     def fetch(self, task: FetchTask) -> Batch:
-        group = "FX_RATES_DAILY" if self.mode == "fx" else "bond_yields_all"
+        groups = {"fx": "FX_RATES_DAILY", "yields": "bond_yields_all", "bcpi": "BCPI_WEEKLY"}
+        group = groups[self.mode]
         ccys = {_parse_cad_base(t.symbol) for t in task.targets if t.symbol} if self.mode == "fx" else None
         query = urlencode({"start_date": task.start_date.isoformat(), "end_date": task.end_date.isoformat()})
         url = f"https://www.bankofcanada.ca/valet/observations/group/{group}/json?{query}"
@@ -172,6 +231,8 @@ class BankOfCanadaSource:
             return parse_boc_fx(
                 payload, start=task.start_date, end=task.end_date, currencies=ccys or None, payload_sha256=h
             )
+        if self.mode == "bcpi":
+            return parse_boc_bcpi(payload, start=task.start_date, end=task.end_date, payload_sha256=h)
         return parse_boc_yields(
             payload, curve_id=self.curve_id, start=task.start_date, end=task.end_date, payload_sha256=h
         )

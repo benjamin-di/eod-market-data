@@ -1,10 +1,20 @@
 """Unified pull/bulk market-data sources (stdlib core + optional extras)."""
 
 from .b3 import B3CotahistSource, parse_b3_cotahist
-from .bankofcanada import BankOfCanadaSource, parse_boc_fx, parse_boc_yields
+from .bankofcanada import BankOfCanadaSource, parse_boc_bcpi, parse_boc_fx, parse_boc_yields
 from .base import FetchTarget, FetchTask, PullSource, RateLimiter, http_get_bytes, sha256_bytes
 from .cboe import CboeIndexSource, parse_cboe_index_csv
 from .centralbank import CentralBankFxSource, CentralBankSeriesSource, parse_ecb_fx_observations
+from .commodities import (
+    EiaSpotSource,
+    ShfeIneFuturesSource,
+    WorldBankCommoditySource,
+    ZceFuturesSource,
+    parse_eia_spot_html,
+    parse_shfe_ine_json,
+    parse_worldbank_cmo_xlsx,
+    parse_zce_daily_txt,
+)
 from .euronext import EuronextSource, parse_euronext_csv
 from .exchanges_apac_ca import (
     AsxSource,
@@ -54,6 +64,7 @@ __all__ = [
     "CentralBankSeriesSource",
     "CmeTermSofrSource",
     "DtccSdrSwapsSource",
+    "EiaSpotSource",
     "EuronextSource",
     "FetchTarget",
     "FetchTask",
@@ -70,15 +81,19 @@ __all__ = [
     "RateLimiter",
     "RiksbankSwestrSource",
     "SgxSource",
+    "ShfeIneFuturesSource",
     "TaifexSource",
     "TmxSource",
     "TreasurySource",
     "TwelveDataFxSource",
     "TwseSource",
+    "WorldBankCommoditySource",
+    "ZceFuturesSource",
     "completed_session_for",
     "http_get_bytes",
     "parse_asx_key_statistics",
     "parse_b3_cotahist",
+    "parse_boc_bcpi",
     "parse_boc_fx",
     "parse_boc_yields",
     "parse_boe_curve_xlsx",
@@ -86,6 +101,7 @@ __all__ = [
     "parse_cme_term_sofr",
     "parse_dtcc_sdr_rates_csv",
     "parse_ecb_fx_observations",
+    "parse_eia_spot_html",
     "parse_euronext_csv",
     "parse_hkex_dayquot",
     "parse_hkex_futures_report",
@@ -100,12 +116,15 @@ __all__ = [
     "parse_nyfed_rates",
     "parse_riksbank_swestr",
     "parse_sgx_stock",
+    "parse_shfe_ine_json",
     "parse_taifex_futures_csv",
     "parse_tmx_timeseries",
     "parse_treasury_csv",
     "parse_twelvedata_bars",
     "parse_twelvedata_fx",
     "parse_twse_day_all_csv",
+    "parse_worldbank_cmo_xlsx",
+    "parse_zce_daily_txt",
     "plan_tasks",
     "sha256_bytes",
 ]

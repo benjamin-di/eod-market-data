@@ -28,6 +28,7 @@ from .sources import (
     CentralBankSeriesSource,
     CmeTermSofrSource,
     DtccSdrSwapsSource,
+    EiaSpotSource,
     EuronextSource,
     HkexFuturesSource,
     HkexSource,
@@ -40,11 +41,14 @@ from .sources import (
     NyFedRatesSource,
     RiksbankSwestrSource,
     SgxSource,
+    ShfeIneFuturesSource,
     TaifexSource,
     TmxSource,
     TreasurySource,
     TwelveDataFxSource,
     TwseSource,
+    WorldBankCommoditySource,
+    ZceFuturesSource,
     plan_tasks,
 )
 
@@ -92,6 +96,16 @@ def _builtin_source(name: str, calendar: Any) -> Any:
         return BankOfCanadaSource(mode="fx")
     if name == "boc_yields":
         return BankOfCanadaSource(mode="yields")
+    if name == "boc_bcpi":
+        return BankOfCanadaSource(mode="bcpi")
+    if name == "eia_spot":
+        return EiaSpotSource()
+    if name in {"shfe", "ine"}:
+        return ShfeIneFuturesSource(venue=name)
+    if name == "zce":
+        return ZceFuturesSource()
+    if name == "worldbank_cmo":
+        return WorldBankCommoditySource()
     if name == "cboe":
         return CboeIndexSource()
     if name in {"nse_cm", "bse_cm", "nse_fo"}:

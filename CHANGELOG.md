@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.6.0] - 2026-12-02
+
+### Added
+
+- **Official Commodity Spot, Futures & Index Sources (zero-key stdlib):**
+  - **US EIA Daily Spot Energy (`eia_spot`):** Official daily USD **WTI Crude (`WTI`/`RWTC`)**, **Brent Crude (`BRENT`/`RBRTE`)**, and **Henry Hub Natural Gas (`HENRY_HUB`/`RNGWHHD`)** via stdlib HTML table parser.
+  - **China Commodity Futures (`shfe`, `ine`, `zce`):** Official daily bulk settlement + OHLCV for SHFE (Gold `au`, Silver `ag`, Copper `cu`, Aluminum `al`, Zinc `zn`, Nickel `ni`, Steel, Rubber), INE (Crude Oil `sc`, Low-Sulfur Fuel Oil, Copper `bc`), and ZCE (Cotton, Sugar, PTA, Methanol, Rapeseed Oil).
+  - **World Bank Pink Sheet (`worldbank_cmo`):** Dynamic current-year XLSX discovery + sparse column-letter-aware stdlib XML parser covering 70+ global monthly commodity benchmarks (Brent, WTI, Gold, Silver, Copper, Iron Ore, Wheat, Corn, Coffee, Cocoa, etc.).
+  - **Bank of Canada BCPI (`boc_bcpi`):** Extended `BankOfCanadaSource(mode="bcpi")` for weekly BCPI Total, Ex-Energy, Energy, Metals & Minerals, Forestry, Agriculture, and Fisheries commodity indices.
+
+### Upgrade
+
+- Action required: None (100% additive minor release; zero new dependencies).
+- Rollback: Pin `eod-market-data==0.5.0`.
+
 ## [0.5.0] - 2026-12-02
 
 ### Added
