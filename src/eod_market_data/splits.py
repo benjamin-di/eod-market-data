@@ -64,3 +64,8 @@ def cumulative_split_divisors(dates, sources) -> pd.Series:
 def has_unadjusted_split(sources) -> bool:
     """Return True if any Source string in `sources` marks an unadjusted cross-unit split."""
     return any(parse_split_factor(s) != 1.0 for s in sources)
+
+
+def has_any_split_event(sources) -> bool:
+    """Return True if any Source string in `sources` records a split event (adjusted or unadjusted)."""
+    return any(s is not None and SPLIT_EVENT_RE.search(str(s)) is not None for s in sources)

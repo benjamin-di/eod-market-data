@@ -165,6 +165,63 @@ class TwelveDataFxSource:
         return Batch(source=self.name, points=tuple(pts), payload_sha256=last_hash)
 
 
+class TwelveDataEquitySource:
+    """Instance-scoped Twelve Data daily equity/ETF PullSource (`eod_bars`)."""
+
+    name = "twelvedata_equity"
+    basis = "split_adjusted"
+    granularity = "symbol_range"
+
+    def __init__(
+        self,
+        *,
+        api_key: str | None = None,
+        limiter: RateLimiter | None = None,
+        get_bytes=http_get_bytes,
+    ) -> None:
+        self._api_key = api_key
+        self.limiter = limiter or RateLimiter(max_calls=8, window_seconds=60.0)
+        self._get_bytes = get_bytes
+
+    def _key(self) -> str:
+        key = self._api_key or os.environ.get("TWELVEDATA_API_KEY") or ""
+        if not key:
+            raise ProviderUnavailableError("TWELVEDATA_API_KEY is unset")
+        return key
+
+    def fetch(self, task: FetchTask) -> Batch:
+        key = self._key()
+        bars: list[Bar] = []
+        last_hash = ""
+        for tgt in task.targets:
+            self.limiter.wait()
+            params: dict[str, str] = {
+                "symbol": tgt.symbol,
+                "interval": "1day",
+                "start_date": task.start_date.isoformat(),
+                "end_date": (task.end_date + timedelta(days=1)).isoformat(),
+                "order": "ASC",
+                "outputsize": str(tgt.config.get("outputsize", 100)),
+                "apikey": key,
+                "format": "JSON",
+            }
+            country = tgt.config.get("country", "United States")
+            if country:
+                params["country"] = str(country)
+            url = TWELVEDATA_BASE + "?" + urlencode(params)
+            raw = self._get_bytes(url, timeout=30.0, redact_secret=key)
+            last_hash = sha256_bytes(raw)
+            batch = parse_twelvedata_bars(
+                json.loads(raw.decode("utf-8", "replace")),
+                instrument_id=tgt.instrument_id,
+                start=task.start_date,
+                end=task.end_date,
+                payload_sha256=last_hash,
+            )
+            bars.extend(batch.bars)
+        return Batch(source=self.name, bars=tuple(bars), payload_sha256=last_hash)
+
+
 def parse_twelvedata_spot_metal(
     payload: dict,
     *,

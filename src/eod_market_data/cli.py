@@ -20,7 +20,10 @@ from .quality import check_db
 from .read import ReadStore
 from .service import QueryService
 from .sources import (
+    AixSource,
+    AlphaVantageSource,
     AsxSource,
+    AthexSource,
     B3CotahistSource,
     BankOfCanadaSource,
     BoerseFrankfurtSource,
@@ -47,6 +50,7 @@ from .sources import (
     TaifexSource,
     TmxSource,
     TreasurySource,
+    TwelveDataEquitySource,
     TwelveDataFxSource,
     TwelveDataSpotSource,
     TwseSource,
@@ -128,8 +132,16 @@ def _builtin_source(name: str, calendar: Any) -> Any:
         return SgxSource()
     if name == "asx":
         return AsxSource()
+    if name == "athex":
+        return AthexSource()
+    if name == "aix":
+        return AixSource()
+    if name == "alphavantage":
+        return AlphaVantageSource()
     if name == "twelvedata":
         return TwelveDataFxSource()
+    if name == "twelvedata_equity":
+        return TwelveDataEquitySource()
     if name == "twelvedata_spot":
         return TwelveDataSpotSource()
     if name == "ecb":

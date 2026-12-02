@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.10.0] - 2026-12-02
+
+### Added
+
+- **Alpha Vantage, Twelve Data Equity, ATHEX, and AIX Official Sources:**
+  - `AlphaVantageSource` & `parse_alphavantage_daily` (`alphavantage`): instance-scoped rate-limited `TIME_SERIES_DAILY` source with secret-redacted URLs and explicit `ProviderRateLimitError` on quota/throttle notices.
+  - `TwelveDataEquitySource` (`twelvedata_equity`): instance-scoped rate-limited daily equity/ETF `PullSource` using `parse_twelvedata_bars` and secret redaction.
+  - `AthexSource` & `parse_athex_chart_api` (`athex`): official Athens Exchange (`athens.euronext.com`) latest-session closing-print source (`GA` -> `XATH`).
+  - `AixSource` & `parse_aix_historical` (`aix`): official Astana International Exchange (`data-feed.aix.kz`) daily historical OHLCV source (`KX` -> `AIXK`), allowlisted in `ALLOWED_EGRESS_HOSTS`.
+  - Wired all four into `eod_market_data.cli._builtin_source` and extended `symbology.BLOOMBERG_EXCH_TO_MIC` with `GA` (`XATH`) and `KX` (`AIXK`).
+
+### Upgrade
+
+- Action required: None (additive minor release; zero new dependencies).
+- Rollback: compatible with `0.9.0`; no schema or wire changes.
+
 ## [0.9.0] - 2026-12-02
 
 ### Added

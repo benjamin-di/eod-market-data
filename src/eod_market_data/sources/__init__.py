@@ -1,5 +1,8 @@
 """Unified pull/bulk market-data sources (stdlib core + optional extras)."""
 
+from .aix import AIX_BASE, AixSource, parse_aix_historical
+from .alphavantage import ALPHAVANTAGE_BASE, AlphaVantageSource, parse_alphavantage_daily
+from .athex import ATHEX_BASE, AthexSource, parse_athex_chart_api
 from .b3 import B3CotahistSource, parse_b3_cotahist
 from .bankofcanada import BankOfCanadaSource, parse_boc_bcpi, parse_boc_fx, parse_boc_yields
 from .base import FetchTarget, FetchTask, PullSource, RateLimiter, http_get_bytes, sha256_bytes
@@ -63,6 +66,7 @@ from .swaps import (
 from .taiwan import TaifexSource, TwseSource, parse_taifex_futures_csv, parse_twse_day_all_csv
 from .treasury import TreasurySource, parse_treasury_csv
 from .twelvedata import (
+    TwelveDataEquitySource,
     TwelveDataFxSource,
     TwelveDataSpotSource,
     parse_twelvedata_bars,
@@ -71,12 +75,18 @@ from .twelvedata import (
 )
 
 __all__ = [
+    "AIX_BASE",
+    "ALPHAVANTAGE_BASE",
+    "ATHEX_BASE",
     "BF_API_BASE",
     "BF_HOME",
     "BF_MICS",
     "BF_TOKEN_URL",
     "BF_WS_URL",
+    "AixSource",
+    "AlphaVantageSource",
     "AsxSource",
+    "AthexSource",
     "B3CotahistSource",
     "BankOfCanadaSource",
     "BoeYieldCurveSource",
@@ -107,6 +117,7 @@ __all__ = [
     "TaifexSource",
     "TmxSource",
     "TreasurySource",
+    "TwelveDataEquitySource",
     "TwelveDataFxSource",
     "TwelveDataSpotSource",
     "TwseSource",
@@ -115,7 +126,10 @@ __all__ = [
     "completed_session_for",
     "fetch_bf_data",
     "http_get_bytes",
+    "parse_aix_historical",
+    "parse_alphavantage_daily",
     "parse_asx_key_statistics",
+    "parse_athex_chart_api",
     "parse_b3_cotahist",
     "parse_boc_bcpi",
     "parse_boc_fx",

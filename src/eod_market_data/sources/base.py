@@ -77,6 +77,7 @@ ALLOWED_EGRESS_HOSTS: frozenset[str] = frozenset(
         "api.openfigi.com",
         "api.live.deutsche-boerse.com",
         "live.deutsche-boerse.com",
+        "data-feed.aix.kz",
     }
 )
 

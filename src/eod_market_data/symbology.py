@@ -40,6 +40,8 @@ BLOOMBERG_EXCH_TO_MIC: dict[str, tuple[str, str]] = {
     "GY": ("XETR", "boerse_frankfurt"),
     "GR": ("XETR", "boerse_frankfurt"),
     "GF": ("XFRA", "boerse_frankfurt"),
+    "GA": ("XATH", "athex"),
+    "KX": ("AIXK", "aix"),
 }
 
 # Friendly descriptions for point-series prefixes in local search.
@@ -661,6 +663,12 @@ def _resolve_openfigi_isin(isin: str, *, post_json=_post_json, get_bytes=http_ge
         elif src_name == "twse":
             ccy = "TWD"
             sources = {"twse": ticker}
+        elif src_name == "athex":
+            ccy = "EUR"
+            sources = {"athex": ticker}
+        elif src_name == "aix":
+            ccy = "USD"
+            sources = {"aix": ticker}
         else:
             ccy = ""
             sources = {}
