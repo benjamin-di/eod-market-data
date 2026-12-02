@@ -16,7 +16,7 @@ Zero-dependency Python 3.11+ EOD market-data SQLite foundation, official exchang
   - `nasdaq`: official Nasdaq historical JSON covering both Nasdaq (`XNAS`) and NYSE (`XNYS`) equities.
   - `treasury`: official US Treasury par-yield curve CSV (all published tenors into `eod_points`).
   - `twelvedata`: instance-scoped rate-limited FX & equity source.
-  - `ecb`: official 16:00 CET ECB FX reference rates via optional `centralbank-data>=0.3.0`.
+  - `ecb` (`[centralbank]`): official 16:00 CET ECB FX reference rates via `centralbank-data>=0.8.1`.
   - `yfinance` (`[yfinance]`): optional Yahoo Finance OHLCV + splits + dividends source.
 - **Serving & MCP-as-a-library (`QueryService` & `mcp_server.register`):** Bounded, JSON-safe, closed-error-envelope query facade mountable onto any MCP server via `register(server, service)`.
 
@@ -29,9 +29,10 @@ pip install eod-market-data
 # Optional extras
 pip install "eod-market-data[calendars]"    # Holiday-exact exchange-calendars adapter
 pip install "eod-market-data[yfinance]"     # Yahoo Finance source
+pip install "eod-market-data[centralbank]"  # Official ECB FX via centralbank-data
 pip install "eod-market-data[yaml]"         # YAML config loader
 pip install "eod-market-data[mcp]"          # MCP server extra
-pip install "eod-market-data[all]"          # calendars + yfinance + pandas + yaml
+pip install "eod-market-data[all]"          # calendars + yfinance + centralbank + pandas + yaml
 ```
 
 ## Quick start

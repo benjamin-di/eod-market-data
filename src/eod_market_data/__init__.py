@@ -33,7 +33,7 @@ from .models import (
 )
 from .read import ReadStore
 
-__version__ = "0.2.1"
+__version__ = "0.2.2"
 
 __all__ = [
     "ADJUSTMENT_BASES",

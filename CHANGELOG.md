@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.2.2] - 2026-12-02
+
+### Added
+
+- Added `[centralbank]` optional extra (`centralbank-data>=0.8.1,<1`, also included in `[all]`) for official ECB FX reference rates via `CentralBankFxSource`.
+
+### Upgrade
+
+- Action required: None (`pip install "eod-market-data[centralbank]"` enables `CentralBankFxSource`).
+- Rollback: Pin `eod-market-data==0.2.1`.
+
 ## [0.2.1] - 2026-12-02
 
 ### Fixed

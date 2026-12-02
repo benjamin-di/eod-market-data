@@ -53,7 +53,7 @@ class CentralBankFxSource:
             from centralbank_data import CentralBankService  # type: ignore[import-not-found]
         except ImportError as exc:
             raise ProviderUnavailableError(
-                "centralbank-data is not installed; install `centralbank-data>=0.3.0` to use CentralBankFxSource"
+                'centralbank-data is not installed; install with `pip install "eod-market-data[centralbank]"`'
             ) from exc
         self._service = CentralBankService()
         return self._service

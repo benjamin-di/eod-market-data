@@ -1,6 +1,6 @@
 [project]
 name = "eod-market-data"
-version = "0.2.1"
+version = "0.2.2"
 description = "Zero-dependency EOD market-data SQLite foundation, official exchange & central-bank feeds, and MCP-ready QueryService"
 readme = "README.md"
 license = "MIT"
@@ -37,10 +37,14 @@ pandas = [
 yaml = [
     "PyYAML>=6,<7",
 ]
+centralbank = [
+    "centralbank-data>=0.8.1,<1",
+]
 mcp = [
     "mcp>=1.0",
 ]
 all = [
+    "centralbank-data>=0.8.1,<1",
     "exchange-calendars>=4.5,<5",
     "pandas>=2.2,<3.1",
     "PyYAML>=6,<7",
