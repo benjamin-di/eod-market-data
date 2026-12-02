@@ -4,12 +4,11 @@ from __future__ import annotations
 
 import json
 import math
-import urllib.request
 from datetime import UTC, date, datetime, timedelta
 
 from ..calendars import SessionCalendar, WeekdaySessionCalendar
-from ..models import Bar, Batch, ProviderSchemaError, ProviderUnavailableError, ValidationError
-from .base import FetchTask, http_get_bytes, sha256_bytes
+from ..models import Bar, Batch, ProviderSchemaError, ValidationError
+from .base import FetchTask, http_get_bytes, http_post_json_bytes, sha256_bytes
 
 TMX_GRAPHQL_URL = "https://app-money.tmx.com/graphql"
 SGX_STOCK_URL = "https://api.sgx.com/securities/v1.1/stocks/code/{code}"
@@ -17,15 +16,7 @@ ASX_STATS_URL = "https://asx.api.markitdigital.com/asx-research/1.0/companies/{c
 
 
 def _post_json_bytes(url: str, payload: dict, *, headers: dict[str, str], timeout: float = 20.0) -> bytes:
-    if not url.startswith("https://"):
-        raise ValidationError("HTTP helper requires an https:// URL")
-    body = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.read()
-    except Exception as exc:
-        raise ProviderUnavailableError(f"POST {url} failed ({type(exc).__name__}): {exc}") from None
+    return http_post_json_bytes(url, payload, headers=headers, timeout=timeout)
 
 
 def parse_tmx_timeseries(

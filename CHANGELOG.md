@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.8.0] - 2026-12-02
+
+### Security
+
+- **Hardened HTTP egress transport (`sources/base.py`):** Enforced an explicit HTTPS host allowlist (`ALLOWED_EGRESS_HOSTS`), validated redirect targets (blocking cross-host SSRF redirects), and bounded streaming + gzip response reads (`MAX_HTTP_RESPONSE_BYTES = 64 MiB`) across both `http_get_bytes` and `http_post_json_bytes`.
+
+### Added
+
+- **Standalone `eod-data-mcp` server (`mcp_app.py` + `Dockerfile`):**
+  - Supports `--transport stdio` and `--transport http` (FastMCP Streamable HTTP with `GET /health`, strict `Host`/`Origin` validation, constant-time `EOD_MCP_BEARER` auth, 1 MiB inbound body cap, and `asyncio.to_thread` offload).
+  - Adds `eod_status` health/summary tool (12 read-only MCP tools total).
+  - Optional `--allow-live-fetch` uses a bounded, **non-enumerable** in-memory TTL cache (never mutates SQLite `instruments`, preventing cross-caller query leakage).
+  - Optional periodic `BackgroundMacroSync` (`EOD_MACRO_SYNC_INTERVAL_S`) to keep the public `macro` preset fresh automatically.
+
+### Upgrade
+
+- Action required: None (core `dependencies = []` unchanged; `[mcp]` extra now installs `fastmcp>=2.10` and `uvicorn>=0.30`).
+- Rollback: Pin `eod-market-data==0.7.0`.
+
 ## [0.7.0] - 2026-12-02
 
 ### Added

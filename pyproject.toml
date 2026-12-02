@@ -1,6 +1,6 @@
 [project]
 name = "eod-market-data"
-version = "0.7.0"
+version = "0.8.0"
 description = "Zero-dependency EOD market-data SQLite foundation, official exchange & central-bank feeds, and MCP-ready QueryService"
 readme = "README.md"
 license = "MIT"
@@ -41,7 +41,8 @@ centralbank = [
     "centralbank-data>=0.8.1,<1",
 ]
 mcp = [
-    "mcp>=1.0",
+    "fastmcp>=2.10,<5",
+    "uvicorn>=0.30,<1",
 ]
 all = [
     "centralbank-data>=0.8.1,<1",
@@ -53,6 +54,7 @@ all = [
 
 [project.scripts]
 eod-data = "eod_market_data.cli:main"
+eod-data-mcp = "eod_market_data.mcp_app:main"
 
 [project.urls]
 Homepage = "https://github.com/benjamin-di/eod-market-data"
@@ -61,11 +63,14 @@ Issues = "https://github.com/benjamin-di/eod-market-data/issues"
 [dependency-groups]
 dev = [
     "exchange-calendars>=4.5,<5",
+    "fastmcp>=2.10",
+    "httpx>=0.28",
     "pandas>=2.2,<3.1",
     "pytest>=8",
     "PyYAML>=6,<7",
     "requests>=2.32,<3",
     "ruff>=0.14",
+    "uvicorn>=0.30",
     "yfinance>=0.2.50,<2",
 ]
 

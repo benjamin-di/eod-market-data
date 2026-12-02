@@ -5,13 +5,12 @@ from __future__ import annotations
 import json
 import re
 import urllib.parse
-import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
 
 from .models import Instrument
-from .sources.base import FetchTarget, http_get_bytes
+from .sources.base import FetchTarget, http_get_bytes, http_post_json_bytes
 from .sources.euronext import EURONEXT_MICS
 
 _ISIN_RE = re.compile(r"^[A-Z]{2}[A-Z0-9]{9}[0-9]$")
@@ -423,19 +422,8 @@ def _search_builtin(query: str) -> list[Candidate]:
 
 
 def _post_json(url: str, payload: Any, *, timeout: float = 12.0) -> Any:
-    body = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(
-        url,
-        data=body,
-        headers={
-            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36",
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-        },
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    raw = http_post_json_bytes(url, payload, timeout=timeout)
+    return json.loads(raw.decode("utf-8"))
 
 
 def _enrich_lse_tidm(tidm: str, *, get_bytes=http_get_bytes) -> Candidate | None:

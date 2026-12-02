@@ -434,8 +434,8 @@ class OfficialSourcesV03Tests(unittest.TestCase):
             def __exit__(self, *a):
                 return False
 
-        with patch("urllib.request.urlopen", return_value=_FakeResp()):
-            self.assertEqual(http_get_bytes("https://example.invalid/data.csv"), payload)
+        with patch("eod_market_data.sources.base._NO_REDIRECT_OPENER.open", return_value=_FakeResp()):
+            self.assertEqual(http_get_bytes("https://cdn.cboe.com/data.csv"), payload)
 
         # 2. Point-aware plan_tasks emits 0 tasks when point series are already stored
         with tempfile.TemporaryDirectory() as tmp:
