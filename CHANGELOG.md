@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.11.1] - 2026-12-11
+
+### Changed
+- Declare `artifact_source = "public"` and `eod-market-data` image in publication metadata for automated digest pinning.
+
+### Upgrade
+- Action required: None.
+- Rollback: Compatible with 0.11.0 (no runtime or schema changes).
+
 ## [0.11.0] - 2026-12-11
 
 ### Changed
