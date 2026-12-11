@@ -23,8 +23,13 @@ _BOC_TENOR_MAP: dict[str, str] = {
 }
 
 
-def _parse_cad_base(symbol: str) -> str:
+_BOC_WILDCARD_TARGETS = frozenset({"", "*", "ALL", "*/CAD", "ALL/CAD"})
+
+
+def _parse_cad_base(symbol: str) -> str | None:
     s = symbol.strip().upper().replace("=X", "")
+    if s in _BOC_WILDCARD_TARGETS:
+        return None
     if "/" in s:
         base, quote = s.split("/", 1)
     elif len(s) == 6:
@@ -218,7 +223,18 @@ class BankOfCanadaSource:
     def fetch(self, task: FetchTask) -> Batch:
         groups = {"fx": "FX_RATES_DAILY", "yields": "bond_yields_all", "bcpi": "BCPI_WEEKLY"}
         group = groups[self.mode]
-        ccys = {_parse_cad_base(t.symbol) for t in task.targets if t.symbol} if self.mode == "fx" else None
+        ccys: set[str] | None = None
+        if self.mode == "fx" and task.targets:
+            parsed_ccys: set[str] = set()
+            is_bulk = False
+            for t in task.targets:
+                base = _parse_cad_base(t.symbol)
+                if base is None:
+                    is_bulk = True
+                    break
+                parsed_ccys.add(base)
+            if not is_bulk and parsed_ccys:
+                ccys = parsed_ccys
         query = urlencode({"start_date": task.start_date.isoformat(), "end_date": task.end_date.isoformat()})
         url = f"https://www.bankofcanada.ca/valet/observations/group/{group}/json?{query}"
         raw = self._get_bytes(url, headers={"Accept": "application/json"}, timeout=20.0)

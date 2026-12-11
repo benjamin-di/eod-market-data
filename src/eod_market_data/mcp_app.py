@@ -14,6 +14,7 @@ import time
 import urllib.parse
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -22,12 +23,13 @@ from . import __version__
 from .calendars import default_calendar
 from .cli import _builtin_source
 from .db import MarketDB
+from .exports import export_fx_files
 from .mcp_server import READ_ONLY_ANNOTATIONS
 from .models import Batch
 from .read import ReadStore
 from .service import DEFAULT_LIMIT, QueryService, execute_safe
 from .sources import plan_tasks
-from .symbology import macro_preset_candidates, resolve, targets_from_instruments
+from .symbology import DEFAULT_FX_SOURCE_POLICY, macro_preset_candidates, resolve, targets_from_instruments
 
 log = logging.getLogger(__name__)
 
@@ -85,13 +87,44 @@ class _LiveFetchCache:
                 self._data.popitem(last=False)
 
 
+_FX_ONLY_SOURCES = frozenset({"ecb", "boc", "bis", "imf_fx", "hkma_fx"})
+
+
+def _fx_source_needs_backfill(ro: ReadStore, src_name: str, provider_name: str) -> bool:
+    """Return True when a bulk FX source has not yet completed its initial multi-series backfill."""
+    if src_name not in _FX_ONLY_SOURCES:
+        return False
+    with closing(ro._connect()) as conn:
+        if src_name == "boc":
+            row = conn.execute(
+                "SELECT COUNT(DISTINCT series_id) FROM eod_points WHERE provider = ? AND field = 'fx_rate'",
+                (provider_name,),
+            ).fetchone()
+            return (int(row[0]) if row else 0) < 2
+        row = conn.execute(
+            "SELECT 1 FROM eod_points WHERE provider = ? AND field = 'fx_rate' LIMIT 1",
+            (provider_name,),
+        ).fetchone()
+        return row is None
+
+
 class BackgroundMacroSync:
     """Periodic background sync for public macro preset instruments stored in `/state/market.db`."""
 
-    def __init__(self, db_path: Path, *, interval_seconds: float = 21600.0, lookback_days: int = 14) -> None:
+    def __init__(
+        self,
+        db_path: Path,
+        *,
+        interval_seconds: float = 21600.0,
+        lookback_days: int = 14,
+        initial_lookback_days: int = 1825,
+        export_dir: Path | None = None,
+    ) -> None:
         self.db_path = db_path
         self.interval_seconds = max(300.0, interval_seconds)
         self.lookback_days = lookback_days
+        self.initial_lookback_days = initial_lookback_days
+        self.export_dir = Path(export_dir) if export_dir is not None else None
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self.last_sync_at: str | None = None
@@ -107,7 +140,6 @@ class BackgroundMacroSync:
             cal = default_calendar()
             now_utc = datetime.now(UTC)
             end_d = now_utc.date()
-            start_d = end_d - timedelta(days=self.lookback_days)
             succeeded = 0
             failed_sources: list[str] = []
             for src_name, targets in sorted(targets_by_source.items()):
@@ -115,7 +147,20 @@ class BackgroundMacroSync:
                     break
                 try:
                     src = _builtin_source(src_name, cal)
-                    tasks = plan_tasks(src, targets, start=start_d, end=end_d, store=ro, calendar=cal, now=now_utc)
+                    needs_backfill = getattr(src, "granularity", "") != "venue_date" and _fx_source_needs_backfill(
+                        ro, src_name, src.name
+                    )
+                    effective_lookback = self.initial_lookback_days if needs_backfill else self.lookback_days
+                    start_d = end_d - timedelta(days=effective_lookback)
+                    tasks = plan_tasks(
+                        src,
+                        targets,
+                        start=start_d,
+                        end=end_d,
+                        store=None if needs_backfill else ro,
+                        calendar=cal,
+                        now=now_utc,
+                    )
                     for task in tasks:
                         if self._stop.is_set():
                             break
@@ -132,6 +177,11 @@ class BackgroundMacroSync:
                 self.last_error = f"partial_sync_failures:{len(failed_sources)}"
             else:
                 self.last_error = None
+            if self.export_dir is not None and not self._stop.is_set():
+                try:
+                    export_fx_files(ReadStore.open(self.db_path), self.export_dir)
+                except Exception as exc:
+                    log.warning("fx export to %s failed: %s", self.export_dir, exc)
         except Exception as exc:
             self.last_error = f"sync_failed:{type(exc).__name__}"
             log.warning("macro sync cycle failed: %s", exc)
@@ -409,7 +459,11 @@ def create_mcp_server(
             "Fetch dated scalar points (bond clean_price_pct, yield_pct, fx_rate, etc.) for a series.",
             eod_get_points,
         ),
-        (f"{prefix}get_fx_rate", "Fetch an FX rate (direct or inverted) on or before a date.", eod_get_fx_rate),
+        (
+            f"{prefix}get_fx_rate",
+            "Fetch an FX rate (direct, inverted, or single-hop pivot triangulated) on or before a date.",
+            eod_get_fx_rate,
+        ),
         (
             f"{prefix}get_fx_rates",
             "Fetch multiple FX rates (e.g. ['EUR/USD', 'USD/CAD']) on or before a date in one call.",
@@ -612,12 +666,20 @@ def main(argv: list[str] | None = None) -> int:
         default=os.environ.get("EOD_MCP_ALLOW_LIVE_FETCH", "").strip().lower() in {"1", "true", "yes"},
         help="Allow non-enumerable in-memory TTL live lookups on eod_get misses.",
     )
+    env_export_dir = os.environ.get("EOD_EXPORT_DIR", "").strip()
+    parser.add_argument(
+        "--export-dir",
+        type=Path,
+        default=Path(env_export_dir) if env_export_dir else None,
+        help="Optional directory for atomic fx-rates.json and fx-history.json exports after each sync.",
+    )
     args = parser.parse_args(argv)
 
     if not args.snapshot:
         db = MarketDB(args.db)
         if args.preset == "macro":
             cands = macro_preset_candidates()
+            db.ensure_source_policy("fx_rate", DEFAULT_FX_SOURCE_POLICY)
             db.ingest(Batch(source="mcp-preset-macro", instruments=tuple(c.to_instrument() for c in cands)))
 
     ro = ReadStore.open_snapshot(args.db) if args.snapshot else ReadStore.open(args.db)
@@ -626,7 +688,7 @@ def main(argv: list[str] | None = None) -> int:
     syncer: BackgroundMacroSync | None = None
     sync_interval = os.environ.get("EOD_MACRO_SYNC_INTERVAL_S", "").strip()
     if args.transport == "http" and not args.snapshot and sync_interval:
-        syncer = BackgroundMacroSync(args.db, interval_seconds=float(sync_interval))
+        syncer = BackgroundMacroSync(args.db, interval_seconds=float(sync_interval), export_dir=args.export_dir)
 
     mcp = create_mcp_server(
         qs,

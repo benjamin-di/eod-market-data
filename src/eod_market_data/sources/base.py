@@ -53,6 +53,7 @@ ALLOWED_EGRESS_HOSTS: frozenset[str] = frozenset(
         "money.tmx.com",
         "www.stoxx.com",
         "data-api.ecb.europa.eu",
+        "stats.bis.org",
         "nsearchives.nseindia.com",
         "www.bseindia.com",
         "bvmf.bmfbovespa.com.br",

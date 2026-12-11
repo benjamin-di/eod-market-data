@@ -6,6 +6,7 @@ from .athex import ATHEX_BASE, AthexSource, parse_athex_chart_api
 from .b3 import B3CotahistSource, parse_b3_cotahist
 from .bankofcanada import BankOfCanadaSource, parse_boc_bcpi, parse_boc_fx, parse_boc_yields
 from .base import FetchTarget, FetchTask, PullSource, RateLimiter, http_get_bytes, sha256_bytes
+from .bis import BIS_FX_URL, BisFxSource, parse_bis_fx_csv
 from .boerse_frankfurt import (
     BF_API_BASE,
     BF_HOME,
@@ -17,7 +18,14 @@ from .boerse_frankfurt import (
     parse_boerse_frankfurt_snapshot,
 )
 from .cboe import CboeIndexSource, parse_cboe_index_csv
-from .centralbank import CentralBankFxSource, CentralBankSeriesSource, parse_ecb_fx_observations
+from .centralbank import (
+    ECB_EXR_URL,
+    CentralBankFxSource,
+    CentralBankSeriesSource,
+    EcbExrSource,
+    parse_ecb_exr_csv,
+    parse_ecb_fx_observations,
+)
 from .commodities import (
     EiaSpotSource,
     ShfeIneFuturesSource,
@@ -83,12 +91,15 @@ __all__ = [
     "BF_MICS",
     "BF_TOKEN_URL",
     "BF_WS_URL",
+    "BIS_FX_URL",
+    "ECB_EXR_URL",
     "AixSource",
     "AlphaVantageSource",
     "AsxSource",
     "AthexSource",
     "B3CotahistSource",
     "BankOfCanadaSource",
+    "BisFxSource",
     "BoeYieldCurveSource",
     "BoerseFrankfurtSource",
     "CboeIndexSource",
@@ -96,6 +107,7 @@ __all__ = [
     "CentralBankSeriesSource",
     "CmeTermSofrSource",
     "DtccSdrSwapsSource",
+    "EcbExrSource",
     "EiaSpotSource",
     "EuronextSource",
     "FetchTarget",
@@ -131,6 +143,7 @@ __all__ = [
     "parse_asx_key_statistics",
     "parse_athex_chart_api",
     "parse_b3_cotahist",
+    "parse_bis_fx_csv",
     "parse_boc_bcpi",
     "parse_boc_fx",
     "parse_boc_yields",
@@ -139,6 +152,7 @@ __all__ = [
     "parse_cboe_index_csv",
     "parse_cme_term_sofr",
     "parse_dtcc_sdr_rates_csv",
+    "parse_ecb_exr_csv",
     "parse_ecb_fx_observations",
     "parse_eia_spot_html",
     "parse_euronext_csv",

@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.11.0] - 2026-12-11
+
+### Changed
+- Persist all 27 Bank of Canada `FX_RATES_DAILY` pairs when requested via wildcard/macro preset, expand IMF SDR currency mappings (including `BWP`), and seed default `source_policy("fx_rate") = ["ecb", "boc", "hkma", "bis", "imf_fx"]` in the macro preset.
+- Restrict `BackgroundMacroSync` initial 5-year backfill (`initial_lookback_days=1825`) to bulk FX sources (preserving 14-day incremental lookback for routine syncs and `venue_date` sources).
+
+### Added
+- Stdlib zero-dependency official bulk FX sources: `EcbExrSource` (ECB SDMX 29 EUR/XXX pairs) and `BisFxSource` (BIS `WS_XRU` 48 daily USD/XXX pairs).
+- Deterministic single-hop pivot triangulation (provider-policy-first across `CAD`/`USD`/`HKD`/`XDR`/`EUR`) and `RMB -> CNY` lookup alias (keeping `CNH` distinct) in `ReadStore.fx_rate()`, plus `ReadStore.fx_series()` / `QueryService.get_fx_series()`.
+- Opt-in atomic `:ro` FX export writer (`--export-dir` / `EOD_EXPORT_DIR`) publishing `fx-rates.json` (`fx-rates/1`) and `fx-history.json` (`fx-history/1`) after each `BackgroundMacroSync` cycle.
+
+### Upgrade
+- Action required: None (`EOD_EXPORT_DIR` / `--export-dir` is optional).
+- Rollback: Compatible with 0.10.0 (additive SQLite points and optional export files; no schema changes).
+
 ## [0.10.0] - 2026-12-02
 
 ### Added

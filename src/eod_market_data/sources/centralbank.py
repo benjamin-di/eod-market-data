@@ -2,12 +2,123 @@
 
 from __future__ import annotations
 
+import csv
+import io
+import math
 from collections.abc import Iterable
 from datetime import date, datetime
 from typing import Any
 
 from ..models import Batch, Point, ProviderSchemaError, ProviderUnavailableError, ValidationError
-from .base import FetchTask
+from .base import FetchTask, http_get_bytes, sha256_bytes
+
+ECB_EXR_URL = (
+    "https://data-api.ecb.europa.eu/service/data/EXR/D..EUR.SP00.A?startPeriod={start}&endPeriod={end}&format=csvdata"
+)
+_WILDCARD_TARGETS = frozenset({"", "*", "ALL", "EUR/*", "EUR/ALL"})
+
+
+def _parse_ecb_target_ccy(symbol: str) -> str | None:
+    sym = symbol.strip().upper().replace("=X", "")
+    if sym in _WILDCARD_TARGETS:
+        return None
+    if "/" in sym:
+        base, quote = sym.split("/", 1)
+    elif len(sym) == 6 and sym.startswith("EUR"):
+        base, quote = sym[:3], sym[3:]
+    elif len(sym) == 3 and sym.isalpha():
+        base, quote = "EUR", sym
+    else:
+        raise ValidationError(f"Unsupported ECB FX symbol: {symbol!r}")
+    if base != "EUR" or len(quote) != 3 or not quote.isalpha() or quote == "EUR":
+        raise ValidationError(f"ECB EXR series requires EUR/XXX pair, got {symbol!r}")
+    return quote
+
+
+def parse_ecb_exr_csv(
+    text: str,
+    *,
+    currencies: set[str] | None = None,
+    start: date | None = None,
+    end: date | None = None,
+    payload_sha256: str = "",
+) -> Batch:
+    """Parse ECB SDMX CSV (`EXR/D..EUR.SP00.A?format=csvdata`) into `EUR/{CCY}` `fx_rate` points."""
+    reader = csv.DictReader(io.StringIO(text.lstrip("\ufeff")))
+    fieldnames = set(reader.fieldnames or ())
+    if not {"CURRENCY", "TIME_PERIOD", "OBS_VALUE"} <= fieldnames:
+        raise ProviderSchemaError("ECB EXR CSV missing required CURRENCY/TIME_PERIOD/OBS_VALUE columns")
+    allowed = {c.strip().upper() for c in currencies} if currencies else None
+    points: list[Point] = []
+    seen: set[tuple[str, date]] = set()
+    for row in reader:
+        ccy = (row.get("CURRENCY") or "").strip().upper()
+        if len(ccy) != 3 or not ccy.isalpha() or ccy == "EUR":
+            continue
+        if allowed is not None and ccy not in allowed:
+            continue
+        raw_d = (row.get("TIME_PERIOD") or "").strip()
+        if not raw_d:
+            continue
+        try:
+            d = date.fromisoformat(raw_d[:10])
+        except ValueError:
+            continue
+        if start and d < start:
+            continue
+        if end and d > end:
+            continue
+        raw_v = (row.get("OBS_VALUE") or "").strip()
+        if not raw_v:
+            continue
+        try:
+            val = float(raw_v)
+        except ValueError:
+            continue
+        if not math.isfinite(val) or val <= 0:
+            continue
+        key = (ccy, d)
+        if key in seen:
+            continue
+        seen.add(key)
+        points.append(Point(series_id=f"EUR/{ccy}", trade_date=d, provider="ecb", field="fx_rate", value=val))
+    if not points:
+        raise ProviderSchemaError("ECB EXR CSV returned no observations in requested range")
+    return Batch(source="ecb", points=tuple(points), payload_sha256=payload_sha256)
+
+
+class EcbExrSource:
+    """Zero-dependency stdlib ECB daily FX reference rates (`EXR/D..EUR.SP00.A`, all ~30+ currencies)."""
+
+    name = "ecb"
+    basis = "unadjusted"
+    granularity = "symbol_batch"
+
+    def __init__(self, *, get_bytes=http_get_bytes) -> None:
+        self._get_bytes = get_bytes
+
+    def fetch(self, task: FetchTask) -> Batch:
+        requested: set[str] | None = None
+        if task.targets:
+            ccys: set[str] = set()
+            is_bulk = False
+            for tgt in task.targets:
+                parsed = _parse_ecb_target_ccy(tgt.symbol)
+                if parsed is None:
+                    is_bulk = True
+                    break
+                ccys.add(parsed)
+            if not is_bulk and ccys:
+                requested = ccys
+        url = ECB_EXR_URL.format(start=task.start_date.isoformat(), end=task.end_date.isoformat())
+        raw = self._get_bytes(url, headers={"Accept": "text/csv"}, timeout=30.0)
+        return parse_ecb_exr_csv(
+            raw.decode("utf-8", "replace"),
+            currencies=requested,
+            start=task.start_date,
+            end=task.end_date,
+            payload_sha256=sha256_bytes(raw),
+        )
 
 
 def parse_ecb_fx_observations(

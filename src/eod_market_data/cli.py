@@ -26,13 +26,14 @@ from .sources import (
     AthexSource,
     B3CotahistSource,
     BankOfCanadaSource,
+    BisFxSource,
     BoerseFrankfurtSource,
     BoeYieldCurveSource,
     CboeIndexSource,
-    CentralBankFxSource,
     CentralBankSeriesSource,
     CmeTermSofrSource,
     DtccSdrSwapsSource,
+    EcbExrSource,
     EiaSpotSource,
     EuronextSource,
     HkexFuturesSource,
@@ -58,7 +59,7 @@ from .sources import (
     ZceFuturesSource,
     plan_tasks,
 )
-from .symbology import macro_preset_candidates, resolve, targets_from_instruments
+from .symbology import DEFAULT_FX_SOURCE_POLICY, macro_preset_candidates, resolve, targets_from_instruments
 
 
 def _builtin_source(name: str, calendar: Any) -> Any:
@@ -145,7 +146,9 @@ def _builtin_source(name: str, calendar: Any) -> Any:
     if name == "twelvedata_spot":
         return TwelveDataSpotSource()
     if name == "ecb":
-        return CentralBankFxSource()
+        return EcbExrSource()
+    if name == "bis":
+        return BisFxSource()
     if name == "centralbank":
         return CentralBankSeriesSource()
     if name == "yfinance":
@@ -175,6 +178,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
         )
     elif args.preset == "macro":
         cands = macro_preset_candidates()
+        db.ensure_source_policy("fx_rate", DEFAULT_FX_SOURCE_POLICY)
         res = db.ingest(Batch(source="init-preset-macro", instruments=tuple(c.to_instrument() for c in cands)))
         print(
             json.dumps(

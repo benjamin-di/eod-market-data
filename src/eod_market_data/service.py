@@ -313,6 +313,50 @@ class QueryService:
                 rates[key] = {"rate": _clean_num(rate), "obs_date": obs_date.isoformat(), "provider": prov}
         return {"requested_date": d.isoformat(), "rates": rates}
 
+    def get_fx_series(
+        self,
+        base_ccy: str,
+        quote_ccy: str,
+        *,
+        start: date | str | None = None,
+        end: date | str | None = None,
+        providers: Sequence[str] | None = None,
+        max_staleness_days: int = 7,
+        limit: int = DEFAULT_LIMIT,
+        cursor: str | None = None,
+    ) -> dict[str, Any]:
+        """Resolve a dated daily FX series (direct, inverse, or single-hop pivot) with pagination."""
+        lim = _clamp_limit(limit, maximum=self.max_points)
+        offset = _decode_cursor(cursor)
+        s = _parse_opt_date(start, "start")
+        e = _parse_opt_date(end, "end")
+        pts = self.store.fx_series(
+            base_ccy,
+            quote_ccy,
+            start=s,
+            end=e,
+            providers=providers,
+            max_staleness_days=max_staleness_days,
+        )
+        page = pts[offset : offset + lim]
+        next_cursor = _encode_cursor(offset + lim) if offset + lim < len(pts) else None
+        return {
+            "base_ccy": base_ccy.strip().upper(),
+            "quote_ccy": quote_ccy.strip().upper(),
+            "freshness": pts[-1].trade_date.isoformat() if pts else None,
+            "total": len(pts),
+            "points": [
+                {
+                    "date": p.trade_date.isoformat(),
+                    "provider": p.provider,
+                    "value": _clean_num(p.value),
+                    "is_final": p.is_final,
+                }
+                for p in page
+            ],
+            "next_cursor": next_cursor,
+        }
+
     def get_yield_curve(
         self,
         curve_id: str,

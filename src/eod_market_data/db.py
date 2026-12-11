@@ -58,6 +58,25 @@ class MarketDB:
             )
             conn.commit()
 
+    def ensure_source_policy(self, scope: str, providers: Sequence[str]) -> bool:
+        """Seed a default provider preference list for `scope` only if none is set yet."""
+        clean_scope = scope.strip()
+        if not clean_scope:
+            raise ValidationError("scope must be non-empty")
+        clean_providers = [p.strip() for p in providers if p and p.strip()]
+        if not clean_providers:
+            raise ValidationError("providers policy must contain at least one provider")
+        with closing(self._connect()) as conn:
+            cur = conn.execute(
+                """
+                INSERT OR IGNORE INTO source_policy (scope, providers_json)
+                VALUES (?, ?)
+                """,
+                (clean_scope, json.dumps(clean_providers)),
+            )
+            conn.commit()
+            return cur.rowcount > 0
+
     def ingest(self, batch: Batch) -> IngestResult:
         """Validate and atomically ingest a Batch under a single `ingest_runs` audit record."""
         started_at = datetime.now(UTC).isoformat(timespec="seconds")

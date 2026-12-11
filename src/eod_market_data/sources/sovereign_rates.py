@@ -39,18 +39,50 @@ IMF_CURRENCY_CODES: dict[str, str] = {
     "Chinese yuan": "CNY",
     "Japanese yen": "JPY",
     "U.K. pound": "GBP",
+    "Algerian dinar": "DZD",
     "Australian dollar": "AUD",
+    "Botswana pula": "BWP",
     "Brazilian real": "BRL",
+    "Brunei dollar": "BND",
     "Canadian dollar": "CAD",
+    "Chilean peso": "CLP",
+    "Colombian peso": "COP",
+    "Czech koruna": "CZK",
+    "Danish krone": "DKK",
+    "Hungarian forint": "HUF",
+    "Icelandic krona": "ISK",
     "Indian rupee": "INR",
+    "Indonesian rupiah": "IDR",
+    "Iranian rial": "IRR",
+    "Israeli New Shekel": "ILS",
+    "Kazakhstani tenge": "KZT",
     "Korean won": "KRW",
+    "Kuwaiti dinar": "KWD",
+    "Libyan dinar": "LYD",
+    "Malaysian ringgit": "MYR",
+    "Mauritian rupee": "MUR",
     "Mexican peso": "MXN",
+    "Nepalese rupee": "NPR",
     "New Zealand dollar": "NZD",
     "Norwegian krone": "NOK",
+    "Omani rial": "OMR",
+    "Pakistani rupee": "PKR",
+    "Peruvian sol": "PEN",
+    "Philippine peso": "PHP",
+    "Polish zloty": "PLN",
+    "Qatari riyal": "QAR",
+    "Russian ruble": "RUB",
+    "Saudi Arabian riyal": "SAR",
     "Singapore dollar": "SGD",
     "South African rand": "ZAR",
+    "Sri Lankan rupee": "LKR",
     "Swedish krona": "SEK",
     "Swiss franc": "CHF",
+    "Thai baht": "THB",
+    "Trinidadian dollar": "TTD",
+    "Tunisian dinar": "TND",
+    "U.A.E. dirham": "AED",
+    "Uruguayan peso": "UYU",
 }
 
 
@@ -203,7 +235,8 @@ class HkmaSource:
         data = json.loads(raw.decode("utf-8"))
         if self.mode == "hibor":
             return parse_hkma_hibor(data, start=task.start_date, end=task.end_date, payload_sha256=h)
-        ccys = {t.symbol.split("/")[0].strip().upper() for t in task.targets if t.symbol.strip()} or None
+        raw_ccys = [t.symbol.split("/")[0].strip().upper() for t in task.targets if t.symbol.strip()]
+        ccys = None if (not raw_ccys or any(c in {"*", "ALL"} for c in raw_ccys)) else set(raw_ccys)
         return parse_hkma_fx(data, currencies=ccys, start=task.start_date, end=task.end_date, payload_sha256=h)
 
 
@@ -277,13 +310,14 @@ def parse_imf_sdr_tsv(
         except ValueError:
             col_dates.append(None)
 
+    imf_codes_lower = {k.lower(): v for k, v in IMF_CURRENCY_CODES.items()}
     allowed = {c.strip().upper() for c in currencies} if currencies else None
     points: list[Point] = []
     for ln in lines[header_idx + 1 :]:
         if not ln.strip():
             break  # stop before second section ("Currency units per SDR")
         parts = ln.split("\t")
-        code = IMF_CURRENCY_CODES.get(parts[0].strip())
+        code = imf_codes_lower.get(parts[0].strip().lower())
         if not code or (allowed is not None and code not in allowed):
             continue
         for d, raw_v in zip(col_dates, parts[1:], strict=False):
@@ -293,7 +327,10 @@ def parse_imf_sdr_tsv(
                 continue
             if end and d > end:
                 continue
-            val = float(raw_v.strip().replace(",", ""))
+            try:
+                val = float(raw_v.strip().replace(",", ""))
+            except ValueError:
+                continue
             if math.isfinite(val) and val > 0:
                 points.append(Point(f"{code}/XDR", d, "imf_fx", "fx_rate", val))
     if not points:
@@ -317,7 +354,8 @@ class ImfFxSource:
             headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36", "Accept": "*/*"},
             timeout=20.0,
         )
-        ccys = {t.symbol.split("/")[0].strip().upper() for t in task.targets if t.symbol.strip()} or None
+        raw_ccys = [t.symbol.split("/")[0].strip().upper() for t in task.targets if t.symbol.strip()]
+        ccys = None if (not raw_ccys or any(c in {"*", "ALL"} for c in raw_ccys)) else set(raw_ccys)
         return parse_imf_sdr_tsv(
             raw.decode("utf-8", "replace"),
             currencies=ccys,
