@@ -12,35 +12,112 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  released:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: read
-    outputs:
-      done: ${{ steps.check.outputs.done }}
-    steps:
-      - id: check
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
-        run: |
-          done=false
-          if [ "$GITHUB_REF_TYPE" = tag ] && gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            done=true
-            echo "$TAG is already released: nothing to do"
-          fi
-          echo "done=$done" >> "$GITHUB_OUTPUT"
-
   ci:
-    needs: released
-    if: needs.released.outputs.done != 'true'
     uses: ./.github/workflows/ci.yml
     permissions:
       contents: read
 
-  github-release:
+  # The image is built in the release run itself, so the run a deployment records is the one that
+  # produced and tested the digest it pins.
+  image:
     needs: ci
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/${{ github.repository_owner }}/eod-market-data
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/login-action@af1e73f918a031802d376d3c8bbc3fe56130a9b0 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Compute version
+        id: v
+        run: |
+          set -euo pipefail
+          version="$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+          promote=false
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF_TYPE" = tag ]; then
+            [ "${GITHUB_REF_NAME#v}" = "$version" ] || { echo "tag $GITHUB_REF_NAME != $version" >&2; exit 1; }
+            # A published version keeps its digest: deployments pin it.
+            if found="$(docker buildx imagetools inspect "$IMAGE:$version" 2>&1)"; then
+              echo "$IMAGE:$version is already published; release a new version instead" >&2; exit 1
+            fi
+            grep -qxF "ERROR: $IMAGE:$version: not found" <<<"$found" || { echo "could not check $IMAGE:$version: $found" >&2; exit 1; }
+            promote=true
+          fi
+          {
+            echo "version=$version"
+            echo "promote=$promote"
+            echo "candidate=$IMAGE:sha-$(git rev-parse --short=12 HEAD)"
+            echo "build_date=$(git show -s --format=%cI HEAD)"
+          } >> "$GITHUB_OUTPUT"
+      - name: Build and push candidate
+        id: build
+        env:
+          CANDIDATE: ${{ steps.v.outputs.candidate }}
+          VERSION: ${{ steps.v.outputs.version }}
+          BUILD_DATE: ${{ steps.v.outputs.build_date }}
+        run: |
+          set -euo pipefail
+          docker buildx build --push --platform linux/amd64 \
+            --build-arg "VERSION=$VERSION" \
+            --build-arg "VCS_REF=$GITHUB_SHA" \
+            --build-arg "BUILD_DATE=$BUILD_DATE" \
+            --metadata-file "$RUNNER_TEMP/image.json" \
+            --tag "$CANDIDATE" .
+          echo "digest=$(jq -er '."containerimage.digest"' "$RUNNER_TEMP/image.json")" >> "$GITHUB_OUTPUT"
+      - name: Smoke-test the exact digest (offline, read-only root, unprivileged)
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          VERSION: ${{ steps.v.outputs.version }}
+        run: |
+          set -euo pipefail
+          ref="$IMAGE@$DIGEST"
+          docker pull -q "$ref" >/dev/null
+          run=(--network none --read-only --cap-drop ALL --tmpfs /tmp --tmpfs /state:uid=1000,gid=1000)
+          docker run --rm "${run[@]}" --entrypoint python "$ref" -c "
+          import eod_market_data
+          from eod_market_data import MarketDB, QueryService, ReadStore
+          assert eod_market_data.__version__ == '$VERSION', eod_market_data.__version__
+          MarketDB('/state/smoke.db')
+          QueryService(ReadStore.open('/state/smoke.db')).list_instruments()
+          "
+          rc=0
+          refusal="$(timeout 60 docker run --rm "${run[@]}" "$ref" 2>&1)" || rc=$?
+          if [ "$rc" != 1 ] || ! grep -q 'EOD_MCP_BEARER is required' <<<"$refusal"; then
+            echo "expected a refusal to start without a bearer token, got exit $rc: $refusal" >&2; exit 1
+          fi
+          name="smoke-$GITHUB_RUN_ID"
+          trap 'docker rm -f "$name" >/dev/null 2>&1 || true' EXIT
+          docker run -d --name "$name" "${run[@]}" \
+            -e EOD_MCP_BEARER=smoke-token-0123456789abcdef0123456789abcdef "$ref" >/dev/null
+          probe="import urllib.request as u; u.urlopen('http://127.0.0.1:8080/health', timeout=2)"
+          for _ in $(seq 30); do docker exec "$name" python -c "$probe" 2>/dev/null && exit 0; sleep 1; done
+          docker logs "$name" >&2
+          exit 1
+      - name: Promote the tested digest
+        if: steps.v.outputs.promote == 'true'
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          VERSION: ${{ steps.v.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tagged="$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)"
+          [ "$tagged" = "$GITHUB_SHA" ] || { echo "$GITHUB_REF_NAME now names $tagged, not $GITHUB_SHA" >&2; exit 1; }
+          docker buildx imagetools create \
+            --tag "$IMAGE:$VERSION" --tag "$IMAGE:latest" "$IMAGE@$DIGEST"
+
+  github-release:
+    needs: image
     if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-latest
     timeout-minutes: 10

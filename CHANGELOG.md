@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.12.2] - 2026-12-23
+
+### Changed
+
+- Build, smoke-test and promote the container image inside the release run, so the recorded release run is the one that produced the published digest.
+
+### Upgrade
+
+- Action required: none.
+- Rollback: compatible with 0.12.0 and 0.12.1; stored data is unchanged.
+
 ## [0.12.1] - 2026-12-22
 
 ### Fixed
