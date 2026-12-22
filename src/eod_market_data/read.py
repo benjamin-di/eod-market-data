@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import bisect
 import json
-import math
 import sqlite3
 from collections.abc import Iterator, Sequence
 from contextlib import closing, contextmanager
@@ -13,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from .actions import adjust_bars
+from .fx import FxBook, candidate_series_ids, normalize_ccy
 from .models import (
     CorporateAction,
     Identifier,
@@ -27,15 +26,6 @@ from .models import (
 from .schema import verify_readable_schema
 
 MAX_STALENESS_DAYS = 3650
-_SAME_PROVIDER_PIVOTS: tuple[str, ...] = ("CAD", "USD", "HKD", "XDR", "EUR")
-_CROSS_PROVIDER_PIVOTS: tuple[str, ...] = ("USD", "CAD", "EUR", "HKD", "XDR")
-
-
-def _normalize_fx_ccy(ccy: str) -> str:
-    clean = ccy.strip().upper()
-    if clean == "RMB":
-        return "CNY"
-    return clean
 
 
 def _escape_like(value: str) -> str:
@@ -100,6 +90,15 @@ class ReadStore:
                 if row is not None:
                     return list(json.loads(row["providers_json"]))
         return ["manual"]
+
+    def source_health(self) -> dict[str, dict[str, Any]]:
+        """Return persisted sync outcomes per source (empty for databases written before 0.12)."""
+        with closing(self._connect()) as conn:
+            exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'source_health'"
+            ).fetchone()
+            rows = conn.execute("SELECT * FROM source_health ORDER BY source").fetchall() if exists else []
+        return {r["source"]: dict(r) for r in rows}
 
     def list_instruments(self, *, kind: str | None = None) -> list[Instrument]:
         with closing(self._connect()) as conn:
@@ -313,34 +312,25 @@ class ReadStore:
         inst: Instrument,
         order: Sequence[str],
         allowed: set[str] | None,
+        on: date | None = None,
     ) -> ResolvedBar | None:
-        if allowed is None:
-            rows = conn.execute(
-                """
-                SELECT * FROM eod_bars
-                WHERE instrument_id = ?
-                  AND trade_date = (SELECT MAX(trade_date) FROM eod_bars WHERE instrument_id = ?)
-                ORDER BY provider ASC
-                """,
-                (inst.instrument_id, inst.instrument_id),
-            ).fetchall()
-        else:
-            if not allowed:
-                return None
-            prov_json = json.dumps(sorted(allowed))
-            rows = conn.execute(
-                """
-                SELECT * FROM eod_bars
-                WHERE instrument_id = ?
-                  AND provider IN (SELECT value FROM json_each(?))
-                  AND trade_date = (
-                      SELECT MAX(trade_date) FROM eod_bars
-                      WHERE instrument_id = ? AND provider IN (SELECT value FROM json_each(?))
-                  )
-                ORDER BY provider ASC
-                """,
-                (inst.instrument_id, prov_json, inst.instrument_id, prov_json),
-            ).fetchall()
+        prov_json = json.dumps(sorted(allowed)) if allowed is not None else None
+        on_iso = on.isoformat() if on is not None else None
+        rows = conn.execute(
+            """
+            SELECT * FROM eod_bars
+            WHERE instrument_id = :inst
+              AND (:provs IS NULL OR provider IN (SELECT value FROM json_each(:provs)))
+              AND trade_date = (
+                  SELECT MAX(trade_date) FROM eod_bars
+                  WHERE instrument_id = :inst
+                    AND (:provs IS NULL OR provider IN (SELECT value FROM json_each(:provs)))
+                    AND (:on IS NULL OR trade_date <= :on)
+              )
+            ORDER BY provider ASC
+            """,
+            {"inst": inst.instrument_id, "provs": prov_json, "on": on_iso},
+        ).fetchall()
         if not rows:
             return None
         by_prov = {
@@ -363,13 +353,15 @@ class ReadStore:
         }
         return self._pick_by_preference(by_prov, order)
 
-    def latest(self, instrument_id: str, *, providers: Sequence[str] | None = None) -> ResolvedBar | None:
-        """Return the latest EOD bar for `instrument_id` without stitching historical adjustment bases."""
+    def latest(
+        self, instrument_id: str, *, providers: Sequence[str] | None = None, on: date | None = None
+    ) -> ResolvedBar | None:
+        """Return the latest EOD bar (on or before `on`) without stitching historical adjustment bases."""
         with closing(self._connect()) as conn:
             inst = self.get_instrument(instrument_id, _conn=conn)
             order = list(providers) if providers is not None else self.source_policy("bars", _conn=conn)
             allowed = set(order) if providers is not None else None
-            return self._latest_on_conn(conn, inst, order, allowed)
+            return self._latest_on_conn(conn, inst, order, allowed, on)
 
     def latest_batch(
         self,
@@ -455,41 +447,67 @@ class ReadStore:
             )
         return [self._pick_by_preference(by_date[d], order) for d in sorted(by_date)]
 
-    def _fx_direct_or_inverse_leg(
+    def latest_observation(self, ids: Sequence[str], *, provider: str | None = None) -> date | None:
+        """Return the newest stored date across bars and points for any of `ids`."""
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                """
+                SELECT MAX(d) FROM (
+                    SELECT MAX(trade_date) AS d FROM eod_bars
+                    WHERE instrument_id IN (SELECT value FROM json_each(:ids)) AND (:prov IS NULL OR provider = :prov)
+                    UNION ALL
+                    SELECT MAX(trade_date) FROM eod_points
+                    WHERE series_id IN (SELECT value FROM json_each(:ids)) AND (:prov IS NULL OR provider = :prov)
+                )
+                """,
+                {"ids": json.dumps(list(ids)), "prov": provider},
+            ).fetchone()
+        return date.fromisoformat(row[0]) if row[0] is not None else None
+
+    def point_series_ids(self, field: str) -> list[str]:
+        """Return every stored `series_id` that carries `field`."""
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT series_id FROM eod_points WHERE field = ? ORDER BY series_id", (field,)
+            ).fetchall()
+        return [r["series_id"] for r in rows]
+
+    def fx_book(
         self,
-        conn: sqlite3.Connection,
-        from_ccy: str,
-        to_ccy: str,
-        floor: date,
-        on: date,
-        order: Sequence[str],
-        allowed: set[str] | None,
-    ) -> tuple[float, date, str] | None:
-        direct = self.points(
-            f"{from_ccy}/{to_ccy}",
-            "fx_rate",
-            start=floor,
-            end=on,
-            providers=list(order) if allowed is not None else None,
-            _conn=conn,
+        *,
+        pairs: Sequence[tuple[str, str]] | None = None,
+        start: date | None = None,
+        end: date | None = None,
+        providers: Sequence[str] | None = None,
+        _conn: sqlite3.Connection | None = None,
+    ) -> FxBook:
+        """Load stored FX observations into an `FxBook` (only series that can price `pairs`, when given)."""
+        sids: str | None = None
+        if pairs is not None:
+            sids = json.dumps(sorted({sid for b, q in pairs for sid in candidate_series_ids(b, q)}))
+        s_iso = start.isoformat() if start is not None else None
+        e_iso = end.isoformat() if end is not None else None
+        with self._use_conn(_conn) as conn:
+            order = list(providers) if providers is not None else self.source_policy("fx_rate", _conn=conn)
+            rows = conn.execute(
+                """
+                SELECT series_id, trade_date, provider, value, is_final
+                FROM eod_points
+                WHERE field = 'fx_rate'
+                  AND (? IS NULL OR series_id IN (SELECT value FROM json_each(?)))
+                  AND (? IS NULL OR trade_date >= ?)
+                  AND (? IS NULL OR trade_date <= ?)
+                """,
+                (sids, sids, s_iso, s_iso, e_iso, e_iso),
+            ).fetchall()
+        return FxBook(
+            (
+                (r["series_id"], date.fromisoformat(r["trade_date"]), r["provider"], r["value"], bool(r["is_final"]))
+                for r in rows
+            ),
+            policy=order,
+            allowed=providers,
         )
-        if direct:
-            pt = direct[-1]
-            if math.isfinite(pt.value) and pt.value > 0:
-                return (pt.value, pt.trade_date, pt.provider)
-        inverse = self.points(
-            f"{to_ccy}/{from_ccy}",
-            "fx_rate",
-            start=floor,
-            end=on,
-            providers=list(order) if allowed is not None else None,
-            _conn=conn,
-        )
-        if inverse:
-            pt = inverse[-1]
-            if math.isfinite(pt.value) and pt.value > 0:
-                return (1.0 / pt.value, pt.trade_date, f"{pt.provider} (inverted)")
-        return None
 
     def fx_rate(
         self,
@@ -501,102 +519,33 @@ class ReadStore:
         max_staleness_days: int = 7,
         _conn: sqlite3.Connection | None = None,
     ) -> tuple[float, date, str] | None:
-        """Return `(units_of_quote_per_1_base, obs_date, provider)` via direct, inverse, or single-hop pivot."""
+        """Return `(units_of_quote_per_1_base, obs_date, provider)`: the last `fx_series` point on or before `on`."""
+        key = (normalize_ccy(base_ccy), normalize_ccy(quote_ccy))
+        return self._fx_rates([key], on, providers, max_staleness_days, _conn=_conn)[key]
+
+    def _fx_rates(
+        self,
+        pairs: Sequence[tuple[str, str]],
+        on: date,
+        providers: Sequence[str] | None,
+        max_staleness_days: int,
+        *,
+        _conn: sqlite3.Connection | None = None,
+    ) -> dict[tuple[str, str], tuple[float, date, str] | None]:
         staleness = _validate_staleness(max_staleness_days)
-        base = _normalize_fx_ccy(base_ccy)
-        quote = _normalize_fx_ccy(quote_ccy)
-        if base == quote:
-            return (1.0, on, "identity")
-        floor = on - timedelta(days=staleness)
-        with self._use_conn(_conn) as conn:
-            order = list(providers) if providers is not None else self.source_policy("fx_rate", _conn=conn)
-            allowed = set(order) if providers is not None else None
-
-            # 1. Direct and inverse lookup
-            direct_or_inv = self._fx_direct_or_inverse_leg(conn, base, quote, floor, on, order, allowed)
-            if direct_or_inv is not None:
-                return direct_or_inv
-
-            # 2. Same-provider single-hop pivot triangulation (provider policy outer, pivot inner)
-            floor_iso = floor.isoformat()
-            on_iso = on.isoformat()
-            candidate_pivots = [p for p in _SAME_PROVIDER_PIVOTS if p != base and p != quote]
-            all_sids = tuple(
-                dict.fromkeys(
-                    sid
-                    for pivot in candidate_pivots
-                    for sid in (f"{base}/{pivot}", f"{pivot}/{base}", f"{pivot}/{quote}", f"{quote}/{pivot}")
-                )
-            )
-            if all_sids:
-                placeholders = ",".join("?" for _ in all_sids)
-                rows = conn.execute(
-                    f"""
-                    SELECT series_id, trade_date, provider, value
-                    FROM eod_points
-                    WHERE field = 'fx_rate'
-                      AND series_id IN ({placeholders})
-                      AND trade_date >= ? AND trade_date <= ?
-                    ORDER BY trade_date ASC
-                    """,  # noqa: S608 - parameterized placeholder count only
-                    (*all_sids, floor_iso, on_iso),
-                ).fetchall()
-                by_prov: dict[str, dict[str, tuple[date, float]]] = {}
-                for r in rows:
-                    prov = r["provider"]
-                    if allowed is not None and prov not in allowed:
-                        continue
-                    val = float(r["value"])
-                    if not math.isfinite(val) or val <= 0:
-                        continue
-                    by_prov.setdefault(prov, {})[r["series_id"]] = (date.fromisoformat(r["trade_date"]), val)
-                ordered_provs = [p for p in order if p in by_prov] + sorted(p for p in by_prov if p not in order)
-                for prov in ordered_provs:
-                    series_map = by_prov[prov]
-                    for pivot in candidate_pivots:
-                        s0, s1, s2, s3 = (
-                            f"{base}/{pivot}",
-                            f"{pivot}/{base}",
-                            f"{pivot}/{quote}",
-                            f"{quote}/{pivot}",
-                        )
-                        leg_a: tuple[float, date] | None = None
-                        if s0 in series_map:
-                            d_a, v_a = series_map[s0]
-                            leg_a = (v_a, d_a)
-                        elif s1 in series_map:
-                            d_a, v_a = series_map[s1]
-                            leg_a = (1.0 / v_a, d_a)
-                        if leg_a is None:
-                            continue
-                        leg_b: tuple[float, date] | None = None
-                        if s2 in series_map:
-                            d_b, v_b = series_map[s2]
-                            leg_b = (v_b, d_b)
-                        elif s3 in series_map:
-                            d_b, v_b = series_map[s3]
-                            leg_b = (1.0 / v_b, d_b)
-                        if leg_b is None:
-                            continue
-                        return (leg_a[0] * leg_b[0], min(leg_a[1], leg_b[1]), f"{prov} (via {pivot})")
-
-            # 3. Cross-provider single-hop pivot triangulation
-            for pivot in _CROSS_PROVIDER_PIVOTS:
-                if pivot == base or pivot == quote:
-                    continue
-                leg_a_full = self._fx_direct_or_inverse_leg(conn, base, pivot, floor, on, order, allowed)
-                if leg_a_full is None:
-                    continue
-                leg_b_full = self._fx_direct_or_inverse_leg(conn, pivot, quote, floor, on, order, allowed)
-                if leg_b_full is None:
-                    continue
-                rate_a, date_a, prov_a = leg_a_full
-                rate_b, date_b, prov_b = leg_b_full
-                p_a = prov_a.split(" ", 1)[0]
-                p_b = prov_b.split(" ", 1)[0]
-                label = f"{p_a} (via {pivot})" if p_a == p_b else f"{p_a}+{p_b} (via {pivot})"
-                return (rate_a * rate_b, min(date_a, date_b), label)
-        return None
+        book = self.fx_book(
+            pairs=pairs,
+            # Legs of the oldest eligible date may themselves be carried forward.
+            start=on - timedelta(days=2 * staleness),
+            end=on,
+            providers=providers,
+            _conn=_conn,
+        )
+        out: dict[tuple[str, str], tuple[float, date, str] | None] = {}
+        for base, quote in pairs:
+            val = book.rate(base, quote, on, max_staleness_days=staleness)
+            out[(base, quote)] = (val.rate, val.obs_date, val.provider) if val is not None else None
+        return out
 
     def fx_series(
         self,
@@ -613,166 +562,22 @@ class ReadStore:
         if start and end and start > end:
             raise InvalidRangeError(f"start ({start}) > end ({end})")
         staleness = _validate_staleness(max_staleness_days)
-        base = _normalize_fx_ccy(base_ccy)
-        quote = _normalize_fx_ccy(quote_ccy)
+        base, quote = normalize_ccy(base_ccy), normalize_ccy(quote_ccy)
         pair_id = f"{base}/{quote}"
         if base == quote:
             ref_d = end or start
-            if ref_d is None:
-                return []
-            return [ResolvedPoint(pair_id, ref_d, "identity", "fx_rate", 1.0, True)]
-
-        candidate_sids: set[str] = {f"{base}/{quote}", f"{quote}/{base}"}
-        pivots = tuple(p for p in _SAME_PROVIDER_PIVOTS if p != base and p != quote)
-        for pivot in pivots:
-            candidate_sids.update((f"{base}/{pivot}", f"{pivot}/{base}", f"{pivot}/{quote}", f"{quote}/{pivot}"))
-
-        q_start = (start - timedelta(days=staleness)).isoformat() if start is not None else None
-        q_end = end.isoformat() if end is not None else None
-        with self._use_conn(_conn) as conn:
-            order = list(providers) if providers is not None else self.source_policy("fx_rate", _conn=conn)
-            allowed = set(order) if providers is not None else None
-            rows = conn.execute(
-                """
-                SELECT series_id, trade_date, provider, value
-                FROM eod_points
-                WHERE field = 'fx_rate'
-                  AND series_id IN (SELECT value FROM json_each(?))
-                  AND (? IS NULL OR trade_date >= ?)
-                  AND (? IS NULL OR trade_date <= ?)
-                ORDER BY trade_date ASC, provider ASC
-                """,
-                (json.dumps(sorted(candidate_sids)), q_start, q_start, q_end, q_end),
-            ).fetchall()
-        if not rows:
-            return []
-
-        exact_by_sid_date: dict[tuple[str, date], dict[str, float]] = {}
-        series_prov_dates: dict[tuple[str, str], list[date]] = {}
-        series_prov_vals: dict[tuple[str, str], list[float]] = {}
-        all_provs: set[str] = set()
-        candidate_dates: set[date] = set()
-
-        for r in rows:
-            prov = r["provider"]
-            if allowed is not None and prov not in allowed:
-                continue
-            val = float(r["value"])
-            if not math.isfinite(val) or val <= 0:
-                continue
-            sid = r["series_id"]
-            d = date.fromisoformat(r["trade_date"])
-            all_provs.add(prov)
-            exact_by_sid_date.setdefault((sid, d), {})[prov] = val
-            sp = (sid, prov)
-            series_prov_dates.setdefault(sp, []).append(d)
-            series_prov_vals.setdefault(sp, []).append(val)
-            if (start is None or d >= start) and (end is None or d <= end):
-                candidate_dates.add(d)
-
-        if not candidate_dates:
-            return []
-
-        ordered_provs = [p for p in order if p in all_provs] + sorted(p for p in all_provs if p not in order)
-
-        def _latest_for_sid_prov(sid: str, prov: str, floor_d: date, on_d: date) -> tuple[date, float] | None:
-            dates_list = series_prov_dates.get((sid, prov))
-            if not dates_list:
-                return None
-            idx = bisect.bisect_right(dates_list, on_d) - 1
-            if idx < 0:
-                return None
-            found_d = dates_list[idx]
-            if found_d < floor_d:
-                return None
-            return (found_d, series_prov_vals[(sid, prov)][idx])
-
-        def _best_leg(from_c: str, to_c: str, floor_d: date, on_d: date) -> tuple[float, date, str] | None:
-            for sid, inv in ((f"{from_c}/{to_c}", False), (f"{to_c}/{from_c}", True)):
-                best_d: date | None = None
-                by_p: dict[str, float] = {}
-                for prov in ordered_provs:
-                    hit = _latest_for_sid_prov(sid, prov, floor_d, on_d)
-                    if hit is None:
-                        continue
-                    hd, hv = hit
-                    if best_d is None or hd > best_d:
-                        best_d = hd
-                        by_p = {prov: hv}
-                    elif hd == best_d:
-                        by_p[prov] = hv
-                if best_d is not None and by_p:
-                    chosen_p = next(p for p in ordered_provs if p in by_p)
-                    val = by_p[chosen_p]
-                    return (1.0 / val, best_d, f"{chosen_p} (inverted)") if inv else (val, best_d, chosen_p)
-            return None
-
-        resolved: list[ResolvedPoint] = []
-        for d in sorted(candidate_dates):
-            floor_d = d - timedelta(days=staleness)
-            # 1. Exact-date direct
-            direct_map = exact_by_sid_date.get((f"{base}/{quote}", d))
-            if direct_map:
-                prov = next(p for p in ordered_provs if p in direct_map)
-                resolved.append(ResolvedPoint(pair_id, d, prov, "fx_rate", direct_map[prov], True))
-                continue
-            # 2. Exact-date inverse
-            inv_map = exact_by_sid_date.get((f"{quote}/{base}", d))
-            if inv_map:
-                prov = next(p for p in ordered_provs if p in inv_map)
-                resolved.append(ResolvedPoint(pair_id, d, f"{prov} (inverted)", "fx_rate", 1.0 / inv_map[prov], True))
-                continue
-            # 3. Same-provider pivot (provider policy outer, pivot inner; at least one leg updated on d)
-            hit_pt: ResolvedPoint | None = None
-            for prov in ordered_provs:
-                for pivot in _SAME_PROVIDER_PIVOTS:
-                    if pivot == base or pivot == quote:
-                        continue
-                    la = _latest_for_sid_prov(f"{base}/{pivot}", prov, floor_d, d)
-                    la_inv = False
-                    if la is None:
-                        la = _latest_for_sid_prov(f"{pivot}/{base}", prov, floor_d, d)
-                        la_inv = True
-                    if la is None:
-                        continue
-                    lb = _latest_for_sid_prov(f"{pivot}/{quote}", prov, floor_d, d)
-                    lb_inv = False
-                    if lb is None:
-                        lb = _latest_for_sid_prov(f"{quote}/{pivot}", prov, floor_d, d)
-                        lb_inv = True
-                    if lb is None:
-                        continue
-                    if max(la[0], lb[0]) != d:
-                        continue
-                    ra = (1.0 / la[1]) if la_inv else la[1]
-                    rb = (1.0 / lb[1]) if lb_inv else lb[1]
-                    hit_pt = ResolvedPoint(pair_id, d, f"{prov} (via {pivot})", "fx_rate", ra * rb, True)
-                    break
-                if hit_pt is not None:
-                    break
-            if hit_pt is not None:
-                resolved.append(hit_pt)
-                continue
-            # 4. Cross-provider pivot (at least one leg updated on d)
-            for pivot in _CROSS_PROVIDER_PIVOTS:
-                if pivot == base or pivot == quote:
-                    continue
-                leg_a_full = _best_leg(base, pivot, floor_d, d)
-                if leg_a_full is None:
-                    continue
-                leg_b_full = _best_leg(pivot, quote, floor_d, d)
-                if leg_b_full is None:
-                    continue
-                ra, da, pa = leg_a_full
-                rb, db, pb = leg_b_full
-                if max(da, db) != d:
-                    continue
-                p_a = pa.split(" ", 1)[0]
-                p_b = pb.split(" ", 1)[0]
-                label = f"{p_a} (via {pivot})" if p_a == p_b else f"{p_a}+{p_b} (via {pivot})"
-                resolved.append(ResolvedPoint(pair_id, d, label, "fx_rate", ra * rb, True))
-                break
-        return resolved
+            return [ResolvedPoint(pair_id, ref_d, "identity", "fx_rate", 1.0, True)] if ref_d is not None else []
+        book = self.fx_book(
+            pairs=[(base, quote)],
+            start=start - timedelta(days=staleness) if start is not None else None,
+            end=end,
+            providers=providers,
+            _conn=_conn,
+        )
+        return [
+            ResolvedPoint(pair_id, v.on, v.provider, "fx_rate", v.rate, v.is_final)
+            for v in book.walk(base, quote, start=start, end=end, max_staleness_days=staleness)
+        ]
 
     def fx_rates_batch(
         self,
@@ -783,16 +588,12 @@ class ReadStore:
         max_staleness_days: int = 7,
     ) -> dict[tuple[str, str], tuple[float, date, str] | None]:
         """Resolve multiple FX pairs over a single SQLite connection."""
-        unique_pairs = list(dict.fromkeys((b.strip().upper(), q.strip().upper()) for b, q in pairs))
-        if not unique_pairs:
+        requested = list(dict.fromkeys((b.strip().upper(), q.strip().upper()) for b, q in pairs))
+        if not requested:
             return {}
-        out: dict[tuple[str, str], tuple[float, date, str] | None] = {}
-        with closing(self._connect()) as conn:
-            for base, quote in unique_pairs:
-                out[(base, quote)] = self.fx_rate(
-                    base, quote, on, providers=providers, max_staleness_days=max_staleness_days, _conn=conn
-                )
-        return out
+        keys = {pair: (normalize_ccy(pair[0]), normalize_ccy(pair[1])) for pair in requested}
+        resolved = self._fx_rates(list(dict.fromkeys(keys.values())), on, providers, max_staleness_days)
+        return {pair: resolved[key] for pair, key in keys.items()}
 
     def yield_curve(
         self,
@@ -958,7 +759,6 @@ class ReadStore:
 
             # 2. Search distinct eod_points series not already matched above
             if kind is None or kind in {"rate", "fx", "bond"}:
-                first_like = f"%{_escape_like(tokens[0])}%"
                 pt_rows = conn.execute(
                     """
                     SELECT series_id, field, MIN(trade_date) AS min_d, MAX(trade_date) AS max_d
@@ -967,7 +767,7 @@ class ReadStore:
                     ORDER BY series_id
                     """
                 ).fetchall()
-                _ = first_like  # full distinct series set is small (hundreds); match tokens + friendly descriptions
+                # The distinct series set is small (hundreds), so tokens are matched here, descriptions included.
                 for r in pt_rows:
                     sid = r["series_id"]
                     if sid in seen_ids:

@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import json
-import math
 import re
 from datetime import date
 from urllib.parse import urlencode
 
 from ..models import Bar, Batch, Point, ProviderSchemaError, ValidationError
-from .base import FetchTask, http_get_bytes, sha256_bytes
+from .base import FetchTask, RowAudit, http_get_bytes, sha256_bytes
 
 _FX_KEY_RE = re.compile(r"^FX([A-Z]{3})CAD$")
 _BOC_TENOR_MAP: dict[str, str] = {
@@ -43,6 +42,21 @@ def _parse_cad_base(symbol: str) -> str | None:
     return base
 
 
+def _cell(row: dict, key: str, audit: RowAudit, *, positive: bool) -> float | None:
+    """Read `{"v": "1.23"}` for one series; None when it is missing. Anything unreadable is a format change."""
+    entry = row[key]
+    if entry is None:
+        audit.understood += 1
+        return None
+    if not isinstance(entry, dict) or "v" not in entry:
+        raise ProviderSchemaError(f"Unexpected Bank of Canada entry for {key}: {entry!r}")
+    rejected = audit.rejected
+    val = audit.number(entry["v"], positive=positive)
+    if audit.rejected > rejected:
+        raise ProviderSchemaError(f"Invalid Bank of Canada value for {key}: {entry['v']!r}")
+    return val
+
+
 def parse_boc_fx(
     payload: dict,
     *,
@@ -56,6 +70,7 @@ def parse_boc_fx(
     if not isinstance(obs_list, list):
         raise ProviderSchemaError("Bank of Canada FX payload missing observations list")
     points: list[Point] = []
+    audit = RowAudit()
     for row in obs_list:
         if not isinstance(row, dict) or "d" not in row:
             continue
@@ -63,26 +78,20 @@ def parse_boc_fx(
             d = date.fromisoformat(str(row["d"])[:10])
         except ValueError as exc:
             raise ProviderSchemaError(f"Invalid Bank of Canada date: {row.get('d')!r}") from exc
-        if start and d < start:
+        if (start and d < start) or (end and d > end):
+            audit.understood += 1
             continue
-        if end and d > end:
-            continue
-        for k, entry in row.items():
-            m = _FX_KEY_RE.fullmatch(k)
-            if not m or not isinstance(entry, dict):
-                continue
-            raw_v = entry.get("v")
-            if raw_v is None or raw_v == "":
+        for key in row:
+            m = _FX_KEY_RE.fullmatch(key)
+            if m is None:
                 continue
             base = m.group(1)
             if currencies and base not in currencies:
+                audit.understood += 1
                 continue
-            try:
-                val = float(raw_v)
-            except (TypeError, ValueError) as exc:
-                raise ProviderSchemaError(f"Invalid Bank of Canada FX value for {k}: {raw_v!r}") from exc
-            if not math.isfinite(val) or val <= 0:
-                raise ProviderSchemaError(f"Invalid Bank of Canada FX value for {k}: {raw_v!r}")
+            val = _cell(row, key, audit, positive=True)
+            if val is None:
+                continue
             points.append(
                 Point(
                     series_id=f"{base}/CAD",
@@ -93,7 +102,7 @@ def parse_boc_fx(
                 )
             )
     if not points:
-        raise ProviderSchemaError("Bank of Canada FX returned no observations")
+        raise audit.empty_error("Bank of Canada FX returned no observations", nothing_sent=not obs_list)
     return Batch(source="boc", points=tuple(points), payload_sha256=payload_sha256)
 
 
@@ -110,6 +119,7 @@ def parse_boc_yields(
     if not isinstance(obs_list, list):
         raise ProviderSchemaError("Bank of Canada yield payload missing observations list")
     points: list[Point] = []
+    audit = RowAudit()
     for row in obs_list:
         if not isinstance(row, dict) or "d" not in row:
             continue
@@ -117,23 +127,15 @@ def parse_boc_yields(
             d = date.fromisoformat(str(row["d"])[:10])
         except ValueError as exc:
             raise ProviderSchemaError(f"Invalid Bank of Canada date: {row.get('d')!r}") from exc
-        if start and d < start:
-            continue
-        if end and d > end:
+        if (start and d < start) or (end and d > end):
+            audit.understood += 1
             continue
         for key, tenor in _BOC_TENOR_MAP.items():
-            entry = row.get(key)
-            if not isinstance(entry, dict):
+            if key not in row:
                 continue
-            raw_v = entry.get("v")
-            if raw_v is None or raw_v == "":
+            val = _cell(row, key, audit, positive=False)
+            if val is None:
                 continue
-            try:
-                val = float(raw_v)
-            except (TypeError, ValueError) as exc:
-                raise ProviderSchemaError(f"Invalid Bank of Canada yield for {key}: {raw_v!r}") from exc
-            if not math.isfinite(val):
-                raise ProviderSchemaError(f"Non-finite Bank of Canada yield for {key}: {raw_v!r}")
             points.append(
                 Point(
                     series_id=f"{curve_id}:{tenor}",
@@ -144,7 +146,7 @@ def parse_boc_yields(
                 )
             )
     if not points:
-        raise ProviderSchemaError("Bank of Canada yields returned no observations")
+        raise audit.empty_error("Bank of Canada yields returned no observations", nothing_sent=not obs_list)
     return Batch(source="boc", points=tuple(points), payload_sha256=payload_sha256)
 
 
@@ -171,6 +173,7 @@ def parse_boc_bcpi(
     if not isinstance(obs_list, list):
         raise ProviderSchemaError("Bank of Canada BCPI payload missing observations list")
     bars: list[Bar] = []
+    audit = RowAudit()
     for row in obs_list:
         if not isinstance(row, dict) or "d" not in row:
             continue
@@ -178,31 +181,27 @@ def parse_boc_bcpi(
             d = date.fromisoformat(str(row["d"])[:10])
         except ValueError as exc:
             raise ProviderSchemaError(f"Invalid Bank of Canada date: {row.get('d')!r}") from exc
-        if start and d < start:
-            continue
-        if end and d > end:
+        if (start and d < start) or (end and d > end):
+            audit.understood += 1
             continue
         for key, series_id in _BOC_BCPI_MAP.items():
-            entry = row.get(key)
-            if not isinstance(entry, dict):
+            if key not in row:
                 continue
-            raw_v = entry.get("v")
-            if raw_v is None or raw_v == "":
+            val = _cell(row, key, audit, positive=True)
+            if val is None:
                 continue
-            val = float(raw_v)
-            if math.isfinite(val) and val > 0:
-                bars.append(
-                    Bar(
-                        instrument_id=series_id,
-                        trade_date=d,
-                        provider="boc",
-                        close=val,
-                        volume=None,
-                        basis="unadjusted",
-                    )
+            bars.append(
+                Bar(
+                    instrument_id=series_id,
+                    trade_date=d,
+                    provider="boc",
+                    close=val,
+                    volume=None,
+                    basis="unadjusted",
                 )
+            )
     if not bars:
-        raise ProviderSchemaError("Bank of Canada BCPI returned no observations")
+        raise audit.empty_error("Bank of Canada BCPI returned no observations", nothing_sent=not obs_list)
     return Batch(source="boc", bars=tuple(bars), payload_sha256=payload_sha256)
 
 

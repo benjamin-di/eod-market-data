@@ -14,7 +14,7 @@ from collections.abc import Sequence
 from datetime import date, datetime, timedelta
 
 from ..models import Bar, Batch, ProviderSchemaError, ValidationError
-from .base import FetchTarget, FetchTask, http_get_bytes, sha256_bytes
+from .base import FetchTarget, FetchTask, RowAudit, http_get_bytes, no_rows_error, sha256_bytes
 
 EIA_SPOT_URLS: dict[str, str] = {
     "RWTC": "https://www.eia.gov/dnav/pet/hist/LeafHandler.ashx?n=PET&s=RWTC&f=D",
@@ -49,6 +49,7 @@ def parse_eia_spot_html(
 ) -> Batch:
     """Parse US EIA daily spot energy HTML table (WTI, Brent, Henry Hub) into `eod_bars`."""
     bars: list[Bar] = []
+    audit = RowAudit()
     for raw_label, rest in _EIA_ROW_RE.findall(html):
         label = re.sub(r"&nbsp;|\s+", " ", re.sub(r"<[^>]+>", "", raw_label)).strip()
         m = _EIA_WEEK_RE.search(label)
@@ -60,18 +61,13 @@ def parse_eia_spot_html(
             continue
         cells = [re.sub(r"&nbsp;|<[^>]+>", "", td).strip() for td in _EIA_TD_RE.findall(rest)]
         for offset, cell in enumerate(cells[:5]):
-            if not cell or cell in {"-", "NA", "W"}:
-                continue
-            try:
-                val = float(cell.replace(",", ""))
-            except ValueError:
-                continue
-            if not math.isfinite(val) or val <= 0:
-                continue
             d = monday + timedelta(days=offset)
-            if start and d < start:
+            # Checked first: WTI settled below zero in April 2020, which a bar cannot hold.
+            if (start and d < start) or (end and d > end):
+                audit.understood += 1
                 continue
-            if end and d > end:
+            val = audit.number("" if cell == "W" else cell, positive=True)
+            if val is None:
                 continue
             bars.append(
                 Bar(
@@ -84,7 +80,7 @@ def parse_eia_spot_html(
                 )
             )
     if not bars:
-        raise ProviderSchemaError(f"EIA spot HTML returned no observations for {instrument_id}")
+        raise audit.empty_error(f"EIA spot HTML returned no observations for {instrument_id}")
     bars.sort(key=lambda b: b.trade_date)
     return Batch(source="eia_spot", bars=tuple(bars), payload_sha256=payload_sha256)
 
@@ -107,7 +103,7 @@ class EiaSpotSource:
             url = EIA_SPOT_URLS.get(key)
             if not url:
                 raise ValidationError(f"Unsupported EIA spot symbol: {key!r} (choose from {sorted(EIA_SPOT_URLS)})")
-            raw = self._get_bytes(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=25.0)
+            raw = self._get_bytes(url, timeout=25.0)
             last_hash = sha256_bytes(raw)
             batch = parse_eia_spot_html(
                 raw.decode("utf-8", "replace"),
@@ -379,6 +375,7 @@ def parse_worldbank_cmo_xlsx(
         wanted.append((tgt, col))
 
     bars: list[Bar] = []
+    saw_row = False
     for r_el in rows[header_idx + 1 :]:
         rm = _row_map(r_el)
         raw_m = (rm.get("A") or "").strip()
@@ -389,6 +386,7 @@ def parse_worldbank_cmo_xlsx(
             d = date(yr, mo, calendar.monthrange(yr, mo)[1])
         except ValueError:
             continue
+        saw_row = True
         if start and d < start:
             continue
         if end and d > end:
@@ -407,7 +405,7 @@ def parse_worldbank_cmo_xlsx(
                     )
                 )
     if not bars:
-        raise ProviderSchemaError("World Bank Pink Sheet returned no observations in requested range")
+        raise no_rows_error("World Bank Pink Sheet returned no observations in requested range", recognized=saw_row)
     bars.sort(key=lambda b: (b.instrument_id, b.trade_date))
     return Batch(source="worldbank_cmo", bars=tuple(bars), payload_sha256=payload_sha256)
 

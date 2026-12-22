@@ -13,6 +13,7 @@ from ..models import (
     Bar,
     Batch,
     Point,
+    ProviderNoDataError,
     ProviderRateLimitError,
     ProviderSchemaError,
     ProviderUnavailableError,
@@ -272,7 +273,7 @@ def parse_twelvedata_spot_metal(
         seen[d] = val
 
     if not seen:
-        raise ProviderSchemaError(
+        raise ProviderNoDataError(
             f"Twelve Data returned no completed 17:00 NY sessions for {norm_sym} in {start}..{end}"
         )
     bars = tuple(

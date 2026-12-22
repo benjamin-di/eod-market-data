@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import logging
+import math
 import time
 import urllib.error
 import urllib.parse
@@ -14,12 +15,16 @@ import urllib.request
 import zipfile
 import zlib
 from collections import deque
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import date
 from typing import Any, Literal, Protocol, runtime_checkable
 
 from ..models import (
     Batch,
+    ProviderNoDataError,
     ProviderRateLimitError,
     ProviderSchemaError,
     ProviderUnavailableError,
@@ -28,10 +33,76 @@ from ..models import (
 
 log = logging.getLogger(__name__)
 
+
+def _package_version() -> str:
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        return version("eod-market-data")
+    except PackageNotFoundError:
+        return "dev"
+
+
 Granularity = Literal["symbol_range", "venue_date", "symbol_batch"]
 
 MAX_HTTP_RESPONSE_BYTES = 64 * 1024 * 1024  # 64 MiB streaming response cap
 MAX_REDIRECT_HOPS = 5
+
+# Some official hosts (US EIA) reject bare or browser-imitating agents but accept a client that identifies itself.
+USER_AGENT = f"eod-market-data/{_package_version()} (+https://github.com/benjamin-di/eod-market-data)"
+
+# (timeout seconds, retries) ceiling for interactive lookups; None means each caller's own values apply.
+_HTTP_BUDGET: ContextVar[tuple[float, int] | None] = ContextVar("eod_http_budget", default=None)
+
+
+@contextmanager
+def http_budget(*, timeout: float, retries: int = 0) -> Iterator[None]:
+    """Cap per-request timeout and retries for every HTTP call made inside this context."""
+    token = _HTTP_BUDGET.set((timeout, retries))
+    try:
+        yield
+    finally:
+        _HTTP_BUDGET.reset(token)
+
+
+class RowAudit:
+    """Tell "nothing new" apart from "no longer understood" while parsing one payload.
+
+    Rows outside the window and explicit missing-value markers are understood. Values that are
+    neither a number nor such a marker are rejected: a parse that yields nothing because of them is
+    a format change, not an unpublished day.
+    """
+
+    _MISSING = frozenset({"", "-", ".", "NA", "N/A", "ND", "NAN"})
+
+    def __init__(self) -> None:
+        self.understood = 0
+        self.rejected = 0
+
+    def number(self, raw: object, *, positive: bool = False) -> float | None:
+        """Parse one cell; None means missing or rejected."""
+        if raw is None or (isinstance(raw, str) and raw.strip().upper() in self._MISSING):
+            self.understood += 1
+            return None
+        try:
+            val = math.nan if isinstance(raw, bool) else float(str(raw).strip().replace(",", ""))
+        except ValueError:
+            val = math.nan
+        if not math.isfinite(val) or (positive and val <= 0):
+            self.rejected += 1
+            return None
+        self.understood += 1
+        return val
+
+    def empty_error(self, message: str, *, nothing_sent: bool = False) -> ProviderSchemaError:
+        """Error for a parse without observations; `nothing_sent` marks a valid but empty answer."""
+        return no_rows_error(message, recognized=nothing_sent or (self.understood > 0 and self.rejected == 0))
+
+
+def no_rows_error(message: str, *, recognized: bool) -> ProviderSchemaError:
+    """Error for an empty parse: "nothing new" when the payload held valid rows, else a format change."""
+    return ProviderNoDataError(message) if recognized else ProviderSchemaError(f"{message} (no recognizable rows)")
+
 
 # Strict HTTPS egress allowlist for official market-data & symbology hosts.
 ALLOWED_EGRESS_HOSTS: frozenset[str] = frozenset(
@@ -298,9 +369,12 @@ def http_get_bytes(
 ) -> bytes:
     """Fetch HTTPS bytes using pure stdlib urllib with allowlist, redirect guard, byte cap, and secret redaction."""
     _validate_https_url(url, allowed_hosts=allowed_hosts)
-    req_headers = {"User-Agent": "eod-market-data/0.8", "Accept-Encoding": "gzip"}
+    req_headers = {"User-Agent": USER_AGENT, "Accept-Encoding": "gzip"}
     if headers:
         req_headers.update(headers)
+    budget = _HTTP_BUDGET.get()
+    if budget is not None:
+        timeout, retries = min(timeout, budget[0]), min(retries, budget[1])
     last_exc: Exception | None = None
     for attempt in range(retries + 1):
         try:
@@ -332,7 +406,10 @@ def http_get_bytes(
             break
     msg = _redact_text(str(last_exc), redact_secret)
     safe_url = _redact_text(url.split("?")[0], redact_secret)
-    raise ProviderUnavailableError(f"GET {safe_url} failed ({type(last_exc).__name__}): {msg}") from None
+    raise ProviderUnavailableError(
+        f"GET {safe_url} failed ({type(last_exc).__name__}): {msg}",
+        status_code=last_exc.code if isinstance(last_exc, urllib.error.HTTPError) else None,
+    ) from None
 
 
 def http_post_json_bytes(
@@ -354,6 +431,9 @@ def http_post_json_bytes(
     }
     if headers:
         req_headers.update(headers)
+    budget = _HTTP_BUDGET.get()
+    if budget is not None:
+        timeout = min(timeout, budget[0])
     body = json.dumps(payload).encode("utf-8")
     try:
         return _open_with_validated_redirects(
@@ -370,6 +450,8 @@ def http_post_json_bytes(
     except urllib.error.HTTPError as exc:
         if exc.code == 429:
             raise ProviderRateLimitError(f"HTTP 429 rate limited on {url.split('?')[0]}") from None
-        raise ProviderUnavailableError(f"POST {url.split('?')[0]} failed (HTTPError): {exc}") from None
+        raise ProviderUnavailableError(
+            f"POST {url.split('?')[0]} failed (HTTPError): {exc}", status_code=exc.code
+        ) from None
     except Exception as exc:
         raise ProviderUnavailableError(f"POST {url.split('?')[0]} failed ({type(exc).__name__}): {exc}") from None

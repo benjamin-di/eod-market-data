@@ -219,7 +219,7 @@ def test_live_fetch_cache_is_bounded_and_non_enumerable(tmp_path: Path, monkeypa
 
     monkeypatch.setattr(
         mcp_app_mod,
-        "_live_fetch_candidate",
+        "_live_fetch",
         lambda q, *, cache: {
             "status": "ok",
             "type": "bar",

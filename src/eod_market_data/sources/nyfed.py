@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import json
-import math
 from datetime import date
 
 from ..models import Batch, Point, ProviderSchemaError, ValidationError
-from .base import FetchTask, http_get_bytes, sha256_bytes
+from .base import FetchTask, RowAudit, http_get_bytes, sha256_bytes
 
 NYFED_RATES: dict[str, str] = {
     "SOFR": "secured/sofr",
@@ -31,23 +30,23 @@ def parse_nyfed_rates(
         raise ProviderSchemaError("NY Fed payload missing refRates list")
     expected = rate_type.strip().upper()
     points: list[Point] = []
+    audit = RowAudit()
     for row in payload["refRates"]:
         if not isinstance(row, dict):
             continue
         if str(row.get("type", "")).upper() != expected:
             continue
         raw_date = str(row.get("effectiveDate") or "").strip()
-        raw_rate = row.get("percentRate")
-        if not raw_date or raw_rate is None or isinstance(raw_rate, bool):
+        if not raw_date or "percentRate" not in row:
+            audit.rejected += 1
             continue
         d = date.fromisoformat(raw_date[:10])
-        if start and d < start:
+        if (start and d < start) or (end and d > end):
+            audit.understood += 1
             continue
-        if end and d > end:
+        val = audit.number(row["percentRate"])
+        if val is None:
             continue
-        val = float(raw_rate)
-        if not math.isfinite(val):
-            raise ProviderSchemaError(f"Non-finite NY Fed rate: {raw_rate!r}")
         points.append(
             Point(
                 series_id=f"NYFED:{expected}",
@@ -58,7 +57,7 @@ def parse_nyfed_rates(
             )
         )
     if not points:
-        raise ProviderSchemaError(f"NY Fed returned no {expected} observations")
+        raise audit.empty_error(f"NY Fed returned no {expected} observations", nothing_sent=not payload["refRates"])
     return Batch(source="nyfed", points=tuple(points), payload_sha256=payload_sha256)
 
 

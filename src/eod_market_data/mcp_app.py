@@ -14,8 +14,7 @@ import time
 import urllib.parse
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
-from contextlib import closing
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -25,11 +24,21 @@ from .cli import _builtin_source
 from .db import MarketDB
 from .exports import export_fx_files
 from .mcp_server import READ_ONLY_ANNOTATIONS
-from .models import Batch
+from .models import POINT_FIELD_UNITS, Batch
+from .quality import check_points
 from .read import ReadStore
 from .service import DEFAULT_LIMIT, QueryService, execute_safe
 from .sources import plan_tasks
-from .symbology import DEFAULT_FX_SOURCE_POLICY, macro_preset_candidates, resolve, targets_from_instruments
+from .sources.base import http_budget
+from .sources.registry import source_info
+from .symbology import (
+    DEFAULT_FX_SOURCE_POLICY,
+    Candidate,
+    macro_preset_candidates,
+    resolve,
+    targets_from_instruments,
+)
+from .sync import run_sync, source_status
 
 log = logging.getLogger(__name__)
 
@@ -37,6 +46,8 @@ MIN_BEARER_LEN = 32
 MAX_HTTP_BODY_BYTES = 1 * 1024 * 1024  # 1 MiB
 LIVE_CACHE_MAX_ENTRIES = 256
 LIVE_CACHE_TTL_SECONDS = 900.0  # 15 min
+LIVE_HTTP_TIMEOUT_SECONDS = 8.0
+_LISTING_ID_RE = re.compile(r"[A-Z0-9]{4}:([A-Z0-9.\- ]{1,20}):[A-Z]{3}")
 
 
 def parse_bearer_tokens(raw: str | None) -> tuple[str, ...]:
@@ -64,6 +75,20 @@ class _LiveFetchCache:
         self._ttl = ttl_seconds
         self._lock = threading.Lock()
         self._data: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
+        self._offered: OrderedDict[str, Candidate] = OrderedDict()
+
+    def offer(self, candidates: list[Candidate]) -> None:
+        """Remember listings returned as candidates, so a follow-up call can name one by its id."""
+        with self._lock:
+            for cand in candidates:
+                self._offered[cand.instrument_id.lower()] = cand
+                self._offered.move_to_end(cand.instrument_id.lower())
+            while len(self._offered) > self._max_entries:
+                self._offered.popitem(last=False)
+
+    def offered(self, key: str) -> Candidate | None:
+        with self._lock:
+            return self._offered.get(key)
 
     def get(self, key: str) -> dict[str, Any] | None:
         now = time.monotonic()
@@ -85,27 +110,6 @@ class _LiveFetchCache:
             self._data.move_to_end(key)
             while len(self._data) > self._max_entries:
                 self._data.popitem(last=False)
-
-
-_FX_ONLY_SOURCES = frozenset({"ecb", "boc", "bis", "imf_fx", "hkma_fx"})
-
-
-def _fx_source_needs_backfill(ro: ReadStore, src_name: str, provider_name: str) -> bool:
-    """Return True when a bulk FX source has not yet completed its initial multi-series backfill."""
-    if src_name not in _FX_ONLY_SOURCES:
-        return False
-    with closing(ro._connect()) as conn:
-        if src_name == "boc":
-            row = conn.execute(
-                "SELECT COUNT(DISTINCT series_id) FROM eod_points WHERE provider = ? AND field = 'fx_rate'",
-                (provider_name,),
-            ).fetchone()
-            return (int(row[0]) if row else 0) < 2
-        row = conn.execute(
-            "SELECT 1 FROM eod_points WHERE provider = ? AND field = 'fx_rate' LIMIT 1",
-            (provider_name,),
-        ).fetchone()
-        return row is None
 
 
 class BackgroundMacroSync:
@@ -130,63 +134,68 @@ class BackgroundMacroSync:
         self.last_sync_at: str | None = None
         self.last_error: str | None = None
         self.sync_in_progress = False
+        self.quality_findings: list[dict[str, Any]] = []
 
     def sync_once(self) -> None:
+        """Run one sync cycle; every failure is recorded per source and never stops the thread."""
         self.sync_in_progress = True
         try:
-            db = MarketDB(self.db_path)
-            ro = ReadStore.open(self.db_path)
-            targets_by_source = targets_from_instruments(ro.list_instruments())
-            cal = default_calendar()
             now_utc = datetime.now(UTC)
-            end_d = now_utc.date()
-            succeeded = 0
-            failed_sources: list[str] = []
-            for src_name, targets in sorted(targets_by_source.items()):
-                if self._stop.is_set():
-                    break
-                try:
-                    src = _builtin_source(src_name, cal)
-                    needs_backfill = getattr(src, "granularity", "") != "venue_date" and _fx_source_needs_backfill(
-                        ro, src_name, src.name
-                    )
-                    effective_lookback = self.initial_lookback_days if needs_backfill else self.lookback_days
-                    start_d = end_d - timedelta(days=effective_lookback)
-                    tasks = plan_tasks(
-                        src,
-                        targets,
-                        start=start_d,
-                        end=end_d,
-                        store=None if needs_backfill else ro,
-                        calendar=cal,
-                        now=now_utc,
-                    )
-                    for task in tasks:
-                        if self._stop.is_set():
-                            break
-                        db.ingest(src.fetch(task))
-                    succeeded += 1
-                except Exception as exc:
-                    failed_sources.append(src_name)
-                    log.warning("macro sync %s failed: %s", src_name, exc)
-            if succeeded > 0 or not targets_by_source:
+            store = ReadStore.open(self.db_path)
+            report = run_sync(
+                MarketDB(self.db_path),
+                targets_from_instruments(store.list_instruments()),
+                start=now_utc.date() - timedelta(days=self.lookback_days),
+                end=now_utc.date(),
+                backfill_from=now_utc.date() - timedelta(days=self.initial_lookback_days),
+                calendar=default_calendar(),
+                now=now_utc,
+                source_factory=_builtin_source,
+                should_stop=self._stop.is_set,
+            )
+            failed = report.failed_sources
+            if len(failed) < len(report.sources) or not report.sources:
                 self.last_sync_at = datetime.now(UTC).isoformat(timespec="seconds")
-            if failed_sources and succeeded == 0:
-                self.last_error = f"all_sources_failed:{len(failed_sources)}"
-            elif failed_sources:
-                self.last_error = f"partial_sync_failures:{len(failed_sources)}"
-            else:
-                self.last_error = None
-            if self.export_dir is not None and not self._stop.is_set():
-                try:
-                    export_fx_files(ReadStore.open(self.db_path), self.export_dir)
-                except Exception as exc:
-                    log.warning("fx export to %s failed: %s", self.export_dir, exc)
+            self.last_error = f"failed_sources:{','.join(failed)}" if failed else None
+            if not self._stop.is_set():
+                self._after_sync(store, now_utc.date())
         except Exception as exc:
             self.last_error = f"sync_failed:{type(exc).__name__}"
             log.warning("macro sync cycle failed: %s", exc)
         finally:
             self.sync_in_progress = False
+
+    def _after_sync(self, store: ReadStore, today: date) -> None:
+        try:
+            self.quality_findings = check_points(store, since=today - timedelta(days=self.lookback_days))
+        except Exception as exc:
+            log.warning("point quality check failed: %s", exc)
+        if self.export_dir is not None:
+            try:
+                export_fx_files(store, self.export_dir)
+            except Exception as exc:
+                log.warning("fx export to %s failed: %s", self.export_dir, exc)
+
+    def status(self) -> dict[str, Any]:
+        """Sync state plus per-source freshness; `degraded` means a source's data is overdue."""
+        store = ReadStore.open(self.db_path)
+        sources = source_status(
+            store,
+            targets_from_instruments(store.list_instruments()),
+            calendar=default_calendar(),
+            source_factory=_builtin_source,
+        )
+        overdue = [entry["source"] for entry in sources if entry["state"] == "overdue"]
+        return {
+            "status": "degraded" if overdue else "ok",
+            "overdue_sources": overdue,
+            "sync_in_progress": self.sync_in_progress,
+            "last_sync_at": self.last_sync_at,
+            "last_sync_error": self.last_error,
+            "sources": sources,
+            "quality_findings_total": len(self.quality_findings),
+            "quality_findings": self.quality_findings[:10],
+        }
 
     def _run(self) -> None:
         while not self._stop.is_set():
@@ -206,22 +215,67 @@ class BackgroundMacroSync:
             self._thread = None
 
 
-def _live_fetch_candidate(query: str, *, cache: _LiveFetchCache) -> dict[str, Any] | None:
-    """Resolve and fetch an untracked public instrument into the non-enumerable TTL cache."""
+def _no_recent_close(cand: Candidate) -> dict[str, Any]:
+    return {
+        "status": "no_recent_close",
+        "instrument_id": cand.instrument_id,
+        "name": cand.name,
+        "hint": "The listing exists, but its official source returned no completed close right now.",
+    }
+
+
+def _live_fetch(query: str, *, cache: _LiveFetchCache) -> dict[str, Any] | None:
+    """Resolve an untracked public instrument and fetch its latest close without persisting anything.
+
+    Returns the observation, the candidates when the name is ambiguous, or None when nothing matched.
+    """
     cache_key = query.strip().lower()
     cached = cache.get(cache_key)
     if cached is not None:
         return cached
-    cands = [c for c in resolve(query, limit=5) if c.fetchable_by]
-    if not cands:
-        return None
-    if len(cands) == 1:
-        cand = cands[0]
-    else:
-        exact = [c for c in cands if c.ticker.lower() == cache_key or c.instrument_id.lower() == cache_key]
-        if len(exact) != 1:
+    # A candidate id ("XNYS:SHEL:USD") is looked up by its symbol and then matched exactly.
+    id_match = _LISTING_ID_RE.fullmatch(query.strip().upper())
+    unreachable: set[str] = set()
+    with http_budget(timeout=LIVE_HTTP_TIMEOUT_SECONDS):
+        offered = cache.offered(cache_key)
+        if offered is not None:
+            return _live_fetch_candidate(offered, cache_key, cache=cache) or _no_recent_close(offered)
+        cands = [
+            c
+            for c in resolve(
+                id_match.group(1) if id_match else query,
+                limit=25 if id_match else 10,
+                deadline=LIVE_HTTP_TIMEOUT_SECONDS,
+                unreachable=unreachable,
+            )
+            if c.fetchable_by and (id_match is None or c.instrument_id.lower() == cache_key)
+        ]
+        if not cands and unreachable:
+            return {
+                "status": "venue_unavailable",
+                "query": query,
+                "unreachable_venues": sorted(unreachable),
+                "hint": "No match at the venues that answered; the listed ones did not respond. Try again later.",
+            }
+        if not cands:
             return None
-        cand = exact[0]
+        exact = [c for c in cands if cache_key in {c.ticker.lower(), c.instrument_id.lower(), (c.isin or "").lower()}]
+        cand = cands[0] if len(cands) == 1 else exact[0] if len(exact) == 1 else None
+        if cand is None:
+            cache.offer(exact or cands)
+            return {
+                "status": "ambiguous",
+                "query": query,
+                "hint": "Repeat eod_get with one candidate's id.",
+                "candidates": [
+                    {"id": c.instrument_id, "name": c.name, "kind": c.kind, "currency": c.currency, "mic": c.mic}
+                    for c in (exact or cands)
+                ],
+            }
+        return _live_fetch_candidate(cand, cache_key, cache=cache) or _no_recent_close(cand)
+
+
+def _live_fetch_candidate(cand: Candidate, cache_key: str, *, cache: _LiveFetchCache) -> dict[str, Any] | None:
     cal = default_calendar()
     now_utc = datetime.now(UTC)
     end_d = now_utc.date()
@@ -230,13 +284,22 @@ def _live_fetch_candidate(query: str, *, cache: _LiveFetchCache) -> dict[str, An
     for src_name, targets in tmap.items():
         try:
             src = _builtin_source(src_name, cal)
-            tasks = plan_tasks(src, targets, start=start_d, end=end_d, store=None, calendar=cal, now=now_utc)
+            tasks = plan_tasks(
+                src,
+                targets,
+                start=start_d,
+                end=end_d,
+                store=None,
+                calendar=cal,
+                now=now_utc,
+                fallback_mic=source_info(src_name).calendar_mic,
+            )
             if not tasks:
                 continue
             batch = src.fetch(tasks[-1])
             matching_bars = [b for b in batch.bars if b.instrument_id == cand.instrument_id]
             if matching_bars:
-                bar = matching_bars[-1]
+                bar = max(matching_bars, key=lambda b: b.trade_date)
                 result: dict[str, Any] = {
                     "status": "ok",
                     "type": "bar",
@@ -259,9 +322,9 @@ def _live_fetch_candidate(query: str, *, cache: _LiveFetchCache) -> dict[str, An
                 }
                 cache.put(cache_key, result)
                 return result
-            matching_points = [p for p in batch.points if p.series_id == cand.instrument_id]
+            matching_points = [p for p in batch.points if p.series_id == cand.instrument_id.removeprefix("FX:")]
             if matching_points:
-                pt = matching_points[-1]
+                pt = max(matching_points, key=lambda p: p.trade_date)
                 result = {
                     "status": "ok",
                     "type": "point",
@@ -271,12 +334,13 @@ def _live_fetch_candidate(query: str, *, cache: _LiveFetchCache) -> dict[str, An
                     "currency": cand.currency,
                     "date": pt.trade_date.isoformat(),
                     "value": pt.value,
+                    "unit": POINT_FIELD_UNITS[pt.field],
                     "provider": pt.provider,
                 }
                 cache.put(cache_key, result)
                 return result
         except Exception as exc:
-            log.debug("live fetch candidate %s via %s failed: %s", query, src_name, exc)
+            log.info("live fetch %s via %s failed: %s", cand.instrument_id, src_name, exc)
             continue
     return None
 
@@ -324,7 +388,7 @@ def create_mcp_server(
         def _run() -> dict[str, Any]:
             res = service.get(query, on=on, providers=providers)
             if res.get("status") == "not_tracked" and allow_live_fetch and providers is None and on is None:
-                live = _live_fetch_candidate(query, cache=live_cache)
+                live = _live_fetch(query, cache=live_cache)
                 if live is not None:
                     return live
             return res
@@ -346,6 +410,7 @@ def create_mcp_server(
         adjustment: str = "split",
         limit: int = DEFAULT_LIMIT,
         cursor: str | None = None,
+        order: str = "asc",
     ) -> dict[str, Any]:
         return await asyncio.to_thread(
             execute_safe,
@@ -357,6 +422,7 @@ def create_mcp_server(
             adjustment=adjustment,
             limit=limit,
             cursor=cursor,
+            order=order,
         )
 
     async def eod_get_latest(instrument_id: str, providers: list[str] | None = None) -> dict[str, Any]:
@@ -373,6 +439,7 @@ def create_mcp_server(
         providers: list[str] | None = None,
         limit: int = DEFAULT_LIMIT,
         cursor: str | None = None,
+        order: str = "asc",
     ) -> dict[str, Any]:
         return await asyncio.to_thread(
             execute_safe,
@@ -384,6 +451,7 @@ def create_mcp_server(
             providers=providers,
             limit=limit,
             cursor=cursor,
+            order=order,
         )
 
     async def eod_get_fx_rate(
@@ -434,7 +502,11 @@ def create_mcp_server(
         )
 
     specs = [
-        (f"{prefix}status", "Report server health, version, DB summary, and background sync state.", eod_status),
+        (
+            f"{prefix}status",
+            "Report version, DB summary, and data freshness per source ('degraded' when a source is overdue).",
+            eod_status,
+        ),
         (f"{prefix}inspect", "Summarize stored instruments, bars, points, and freshness.", eod_inspect),
         (
             f"{prefix}search",
@@ -447,7 +519,11 @@ def create_mcp_server(
             eod_get,
         ),
         (f"{prefix}list_instruments", "List stored instruments with pagination.", eod_list_instruments),
-        (f"{prefix}get_series", "Fetch resolved EOD OHLCV bars for an instrument.", eod_get_series),
+        (
+            f"{prefix}get_series",
+            "Fetch resolved EOD OHLCV bars for an instrument. order='desc' returns the newest first.",
+            eod_get_series,
+        ),
         (f"{prefix}get_latest", "Fetch the latest resolved EOD bar for an instrument.", eod_get_latest),
         (
             f"{prefix}get_latest_batch",
@@ -456,7 +532,9 @@ def create_mcp_server(
         ),
         (
             f"{prefix}get_points",
-            "Fetch dated scalar points (bond clean_price_pct, yield_pct, fx_rate, etc.) for a series.",
+            "Fetch dated scalar points for a series; read values with the returned unit "
+            "(yields are decimal fractions: 0.05 = 5%). field='fx_rate' accepts any currency pair. "
+            "order='desc' returns the newest first.",
             eod_get_points,
         ),
         (
@@ -471,7 +549,7 @@ def create_mcp_server(
         ),
         (
             f"{prefix}get_yield_curve",
-            "Fetch all published tenors for a yield curve on or before a date.",
+            "Fetch all published tenors for a yield curve on or before a date, as decimal fractions (0.05 = 5%).",
             eod_get_yield_curve,
         ),
     ]
@@ -693,17 +771,7 @@ def main(argv: list[str] | None = None) -> int:
     mcp = create_mcp_server(
         qs,
         allow_live_fetch=args.allow_live_fetch,
-        sync_status_fn=(
-            (
-                lambda: {
-                    "sync_in_progress": syncer.sync_in_progress,
-                    "last_sync_at": syncer.last_sync_at,
-                    "last_sync_error": syncer.last_error,
-                }
-            )
-            if syncer is not None
-            else None
-        ),
+        sync_status_fn=syncer.status if syncer is not None else None,
     )
 
     if args.transport == "stdio":

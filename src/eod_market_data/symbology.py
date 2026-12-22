@@ -3,16 +3,22 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import urllib.parse
-from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from concurrent.futures import Future, ThreadPoolExecutor, wait
+from contextvars import copy_context
+from dataclasses import dataclass, field, replace
 from typing import Any
 
-from .models import Instrument
+from .models import Instrument, ProviderRateLimitError, ProviderUnavailableError
 from .sources.base import FetchTarget, http_get_bytes, http_post_json_bytes
 from .sources.euronext import EURONEXT_MICS
 
+log = logging.getLogger(__name__)
+
+# A venue that is down or throttling us has not said "no such listing".
+_NO_ANSWER = (ProviderUnavailableError, ProviderRateLimitError)
 _ISIN_RE = re.compile(r"^[A-Z]{2}[A-Z0-9]{9}[0-9]$")
 
 # Checked-in Bloomberg exchange code -> ISO 10383 MIC for officially supported venues only.
@@ -115,7 +121,7 @@ class Candidate:
 
 
 # Built-in macro, rates, FX, volatility, and commodity catalog (zero network lookup required).
-BUILTIN_CATALOG: tuple[Candidate, ...] = (
+_CATALOG_ENTRIES: tuple[Candidate, ...] = (
     Candidate(
         "UST_PAR:10Y",
         "US Treasury 10Y Par Yield Curve (1M-30Y)",
@@ -382,6 +388,11 @@ BUILTIN_CATALOG: tuple[Candidate, ...] = (
     ),
 )
 
+_KIND_PRICE_UNITS = {"rate": "yield_pct", "index": "index"}
+BUILTIN_CATALOG: tuple[Candidate, ...] = tuple(
+    replace(c, price_unit=_KIND_PRICE_UNITS.get(c.kind, c.price_unit)) for c in _CATALOG_ENTRIES
+)
+
 DEFAULT_FX_SOURCE_POLICY: tuple[str, ...] = ("ecb", "boc", "hkma", "bis", "imf_fx")
 
 MACRO_PRESET_IDS: tuple[str, ...] = (
@@ -441,6 +452,53 @@ def targets_from_instruments(instruments: list[Instrument]) -> dict[str, tuple[F
     return {k: tuple(v) for k, v in by_source.items()}
 
 
+_TENOR_RE = re.compile(r"\b(\d+(?:\.\d+)?)\s*-?\s*(y|yr|yrs|year|years|m|mo|month|months)\b")
+_ALIAS_FILLER = frozenset({"yield", "yields", "rate", "rates", "curve", "bond", "bonds", "note", "the", "government"})
+
+
+def _alias_key(text: str, *, drop_filler: bool = False) -> str:
+    words = [w for w in re.split(r"[\s:/_-]+", text.lower()) if w]
+    return " ".join(w for w in words if not (drop_filler and w in _ALIAS_FILLER))
+
+
+def resolve_alias(query: str) -> str | None:
+    """Map an exact plain-English macro name to its series ID, honouring the tenor asked for.
+
+    `US 10Y` -> `UST_PAR:10Y`, `us 2 year yield` -> `UST_PAR:2Y`, `eur swap 10y` -> `SWAP_EUR:10Y`.
+    Returns None unless exactly one catalog entry carries the name.
+    """
+    text = query.strip().lower()
+    match = _TENOR_RE.search(text)
+    hits: set[str] = set()
+    if match is None:
+        key = _alias_key(text)
+        for cand in BUILTIN_CATALOG:
+            tickers = () if cand.kind == "rate" and cand.ticker == cand.currency else (cand.ticker,)
+            if key and key in {_alias_key(name) for name in (*cand.aliases, *tickers)}:
+                hits.add(cand.instrument_id)
+    else:
+        tenor = f"{match.group(1)}{match.group(2)[0].upper()}"
+        key = _alias_key(f"{text[: match.start()]} {text[match.end() :]}", drop_filler=True)
+        for cand in BUILTIN_CATALOG:
+            prefix, _, default_tenor = cand.instrument_id.partition(":")
+            if not key or cand.kind != "rate" or not _TENOR_RE.fullmatch(default_tenor.lower()):
+                continue
+            if key in {_alias_key(_TENOR_RE.sub(" ", name), drop_filler=True) for name in cand.aliases}:
+                hits.add(f"{prefix}:{tenor}")
+    return hits.pop() if len(hits) == 1 else None
+
+
+def _catalog_candidate(series_id: str) -> Candidate:
+    """Catalog entry for a `resolve_alias()` result, renamed when another tenor of its curve was asked for."""
+    prefix, _, tenor = series_id.partition(":")
+    for cand in BUILTIN_CATALOG:
+        if cand.instrument_id == series_id:
+            return cand
+    cand = next(c for c in BUILTIN_CATALOG if c.instrument_id.startswith(f"{prefix}:"))
+    default_tenor = cand.instrument_id.partition(":")[2]
+    return replace(cand, instrument_id=series_id, name=cand.name.replace(f" {default_tenor} ", f" {tenor} "))
+
+
 def _search_builtin(query: str) -> list[Candidate]:
     tokens = [t for t in re.split(r"[\s:/_-]+", query.strip().lower()) if t]
     if not tokens:
@@ -469,6 +527,8 @@ def _enrich_lse_tidm(tidm: str, *, get_bytes=http_get_bytes) -> Candidate | None
             timeout=10.0,
         )
         data = json.loads(raw.decode("utf-8")).get("data") or {}
+    except _NO_ANSWER:
+        raise
     except Exception:
         return None
     isin = str(data.get("isinCode") or "").strip().upper()
@@ -507,6 +567,8 @@ def _search_euronext(query: str, *, get_bytes=http_get_bytes) -> list[Candidate]
     try:
         raw = get_bytes(url, headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"}, timeout=10.0)
         rows = json.loads(raw.decode("utf-8"))
+    except _NO_ANSWER:
+        raise
     except Exception:
         return []
     if not isinstance(rows, list):
@@ -561,6 +623,8 @@ def _search_nasdaq(query: str, *, get_bytes=http_get_bytes) -> list[Candidate]:
             timeout=10.0,
         )
         rows = json.loads(raw.decode("utf-8")).get("data") or []
+    except _NO_ANSWER:
+        raise  # the host is down: the per-ticker endpoint below would only time out as well
     except Exception:
         rows = []
     out: list[Candidate] = []
@@ -616,9 +680,13 @@ def _search_nasdaq(query: str, *, get_bytes=http_get_bytes) -> list[Candidate]:
     return out
 
 
-def _resolve_openfigi_isin(isin: str, *, post_json=_post_json, get_bytes=http_get_bytes) -> list[Candidate]:
+def _resolve_openfigi_isin(
+    isin: str, *, post_json=_post_json, get_bytes=http_get_bytes, unreachable: set[str] | None = None
+) -> list[Candidate]:
     try:
         resp = post_json("https://api.openfigi.com/v3/mapping", [{"idType": "ID_ISIN", "idValue": isin}])
+    except _NO_ANSWER:
+        raise
     except Exception:
         return []
     rows = resp[0].get("data") if isinstance(resp, list) and resp and isinstance(resp[0], dict) else None
@@ -641,7 +709,12 @@ def _resolve_openfigi_isin(isin: str, *, post_json=_post_json, get_bytes=http_ge
             if ticker in seen_tidms:
                 continue
             seen_tidms.add(ticker)
-            enriched = _enrich_lse_tidm(ticker, get_bytes=get_bytes)
+            try:
+                enriched = _enrich_lse_tidm(ticker, get_bytes=get_bytes)
+            except _NO_ANSWER:  # keep the listings found elsewhere
+                enriched = None
+                if unreachable is not None:
+                    unreachable.add("lse")
             if enriched is not None:
                 out.append(enriched)
             continue
@@ -717,6 +790,11 @@ def _resolve_openfigi_isin(isin: str, *, post_json=_post_json, get_bytes=http_ge
     return out
 
 
+def _submit(pool: ThreadPoolExecutor, fn: Any, *args: Any, **kwargs: Any) -> Future[Any]:
+    """Submit with the caller's context, so an active `http_budget` also limits the worker threads."""
+    return pool.submit(copy_context().run, fn, *args, **kwargs)
+
+
 def resolve(
     query: str,
     *,
@@ -724,36 +802,63 @@ def resolve(
     limit: int = 10,
     get_bytes=http_get_bytes,
     post_json=_post_json,
+    deadline: float | None = None,
+    unreachable: set[str] | None = None,
 ) -> list[Candidate]:
-    """Resolve a human query (name, ticker, ISIN, or macro/commodity alias) via official venues only."""
+    """Resolve a human query (name, ticker, ISIN, or macro/commodity alias) via official venues only.
+
+    A venue that fails or misses `deadline` (seconds, shared by all venues) is skipped and its name
+    is added to `unreachable`, so callers can tell "no such listing" from "could not ask".
+    """
     q = query.strip()
     if not q:
         return []
     ccy_filter = currency.strip().upper() if currency else None
     candidates: list[Candidate] = []
 
-    # 1. Built-in macro/rates/FX/commodity catalog (instant, offline)
+    # 1. Built-in macro/rates/FX/commodity catalog (instant, offline); an exact name needs no search
+    alias_id = resolve_alias(q)
+    if alias_id is not None:
+        named = _catalog_candidate(alias_id)
+        if ccy_filter is None or named.currency == ccy_filter:
+            return [named]
     candidates.extend(_search_builtin(q))
 
     # 2. Remote official-venue discovery
     upper = q.upper()
-    if _ISIN_RE.fullmatch(upper):
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            f_enx = pool.submit(_search_euronext, upper, get_bytes=get_bytes)
-            f_figi = pool.submit(_resolve_openfigi_isin, upper, post_json=post_json, get_bytes=get_bytes)
-            candidates.extend(f_enx.result())
-            candidates.extend(f_figi.result())
-    else:
-        with ThreadPoolExecutor(max_workers=3) as pool:
-            f_enx = pool.submit(_search_euronext, q, get_bytes=get_bytes)
-            f_ndq = pool.submit(_search_nasdaq, q, get_bytes=get_bytes)
-            f_lse = pool.submit(_enrich_lse_tidm, q, get_bytes=get_bytes) if (q.isalnum() and len(q) <= 6) else None
-            candidates.extend(f_ndq.result())
-            candidates.extend(f_enx.result())
-            if f_lse is not None:
-                lse_hit = f_lse.result()
-                if lse_hit is not None:
-                    candidates.append(lse_hit)
+    pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="eod-resolve")
+    try:
+        asked: dict[str, Future[Any]] = {}
+        if _ISIN_RE.fullmatch(upper):
+            asked["euronext"] = _submit(pool, _search_euronext, upper, get_bytes=get_bytes)
+            asked["openfigi"] = _submit(
+                pool,
+                _resolve_openfigi_isin,
+                upper,
+                post_json=post_json,
+                get_bytes=get_bytes,
+                unreachable=unreachable,
+            )
+        else:
+            asked["nasdaq"] = _submit(pool, _search_nasdaq, q, get_bytes=get_bytes)
+            asked["euronext"] = _submit(pool, _search_euronext, q, get_bytes=get_bytes)
+            if q.isalnum() and len(q) <= 6:
+                asked["lse"] = _submit(pool, _enrich_lse_tidm, q, get_bytes=get_bytes)
+        wait(asked.values(), timeout=deadline)
+        for venue, future in asked.items():
+            try:
+                found = future.result(timeout=0)
+            except (TimeoutError, *_NO_ANSWER) as exc:
+                log.info("symbol lookup at %s failed: %s", venue, exc or "deadline exceeded")
+                if unreachable is not None:
+                    unreachable.add(venue)
+                continue
+            if isinstance(found, Candidate):
+                candidates.append(found)
+            elif found:
+                candidates.extend(found)
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
     # Deduplicate by (isin or ticker, mic, currency), preferring fetchable official sources first
     dedup: dict[tuple[str, str | None, str], Candidate] = {}

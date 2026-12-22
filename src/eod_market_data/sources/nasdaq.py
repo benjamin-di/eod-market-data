@@ -9,7 +9,7 @@ from datetime import UTC, date, datetime, timedelta
 from urllib.parse import urlencode
 
 from ..calendars import SessionCalendar, WeekdaySessionCalendar
-from ..models import Bar, Batch, ProviderSchemaError, ValidationError
+from ..models import Bar, Batch, ProviderNoDataError, ProviderSchemaError, ValidationError
 from .base import FetchTask, http_get_bytes, sha256_bytes
 
 _SAFE_SYMBOL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,15}$")
@@ -112,7 +112,7 @@ def parse_nasdaq_historical(
             )
         )
     if not bars:
-        raise ProviderSchemaError(f"Nasdaq returned no completed sessions for {symbol} in {start}..{end}")
+        raise ProviderNoDataError(f"Nasdaq returned no completed sessions for {symbol} in {start}..{end}")
     bars.sort(key=lambda b: b.trade_date)
     return Batch(source="nasdaq", bars=tuple(bars), payload_sha256=payload_sha256)
 

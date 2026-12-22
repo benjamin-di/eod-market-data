@@ -17,6 +17,62 @@ def _default_expected_session(today: date) -> date:
     return d
 
 
+def check_points(
+    store: ReadStore,
+    *,
+    since: date | None = None,
+    fx_divergence_threshold: float = 0.03,
+    yield_jump_threshold: float = 0.01,
+) -> list[dict[str, Any]]:
+    """Cross-check FX between providers on equal dates and flag implausible daily yield moves.
+
+    The FX threshold allows for the hours between official fixings; `yield_jump_threshold` is a
+    decimal fraction, so 0.01 is one percentage point.
+    """
+    findings: list[dict[str, Any]] = []
+    policy = store.source_policy("fx_rate")
+    book = store.fx_book(start=since)
+    providers = [p for p in policy if p in book.providers] + [p for p in book.providers if p not in policy]
+    currencies = sorted({ccy for sid in book.series_ids() for ccy in sid.split("/")} - {"USD"})
+    for ccy in currencies:
+        by_date: dict[date, list[tuple[str, float]]] = {}
+        for prov in providers:
+            for d, rate in book.same_day_rates("USD", ccy, prov):
+                by_date.setdefault(d, []).append((prov, rate))
+        for d, quotes in sorted(by_date.items()):
+            ref_prov, ref = quotes[0]
+            for prov, rate in quotes[1:]:
+                diff = abs(rate / ref - 1.0)
+                if diff > fx_divergence_threshold:
+                    findings.append(
+                        {
+                            "kind": "fx_provider_divergence",
+                            "severity": "warn",
+                            "series_id": f"USD/{ccy}",
+                            "date": d.isoformat(),
+                            "providers": [ref_prov, prov],
+                            "values": [ref, rate],
+                            "diff_pct": round(diff, 6),
+                        }
+                    )
+    for sid in store.point_series_ids("yield_pct"):
+        for prev, curr in pairwise(store.points(sid, "yield_pct", start=since)):
+            move = abs(curr.value - prev.value)
+            if move > yield_jump_threshold:
+                findings.append(
+                    {
+                        "kind": "large_yield_jump",
+                        "severity": "warn",
+                        "series_id": sid,
+                        "provider": curr.provider,
+                        "prev_date": prev.trade_date.isoformat(),
+                        "date": curr.trade_date.isoformat(),
+                        "values": [prev.value, curr.value],
+                    }
+                )
+    return findings
+
+
 def check_db(
     store: ReadStore,
     *,
@@ -156,6 +212,9 @@ def check_db(
                         "date": latest_date.isoformat(),
                     }
                 )
+
+    # Point series change daily and old findings cannot be acted on, so only the last quarter is checked.
+    findings.extend(check_points(store, since=today - timedelta(days=90)))
 
     errors = sum(1 for f in findings if f["severity"] == "error")
     warnings = sum(1 for f in findings if f["severity"] == "warn")

@@ -10,7 +10,7 @@ from datetime import UTC, date, datetime, timedelta
 from urllib.parse import urlencode
 
 from ..calendars import SessionCalendar, WeekdaySessionCalendar
-from ..models import Bar, Batch, Point, ProviderSchemaError, ValidationError
+from ..models import Bar, Batch, Point, ProviderNoDataError, ProviderSchemaError, ValidationError
 from .base import FetchTask, http_get_bytes, sha256_bytes
 
 EURONEXT_MICS = frozenset({"XPAR", "XAMS", "XBRU", "XLIS", "XMIL", "XDUB", "XOSL", "XATH"})
@@ -113,7 +113,7 @@ def parse_euronext_csv(
         )
 
     if not bars and not points:
-        raise ProviderSchemaError(f"Euronext CSV returned no completed sessions for {isin}-{mic} in {start}..{end}")
+        raise ProviderNoDataError(f"Euronext CSV returned no completed sessions for {isin}-{mic} in {start}..{end}")
     bars.sort(key=lambda b: b.trade_date)
     points.sort(key=lambda p: p.trade_date)
     return Batch(source="euronext", bars=tuple(bars), points=tuple(points), payload_sha256=payload_sha256)

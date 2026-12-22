@@ -14,6 +14,8 @@ Zero-dependency Python 3.11+ EOD market-data SQLite foundation, official exchang
   - **Bonds & Rates:** `euronext` bonds (`pct_of_par` -> `clean_price_pct`), `treasury` (US par-yield curve), `nyfed` (`SOFR`/`EFFR`/`OBFR`/`BGCR`/`TGCR`), `boc_yields` (Bank of Canada sovereign yields), `centralbank` (`[centralbank]` — ECB yield curves, BoE, Bundesbank, SNB, Riksbank, Norges Bank, BIS).
   - **Futures & Volatility:** `nse_fo` (`XNSE` UDiFF F&O bulk), `hkex_futures` (`XHKF` HSI/HSCEI/HSTECH), `taifex` (`XTAF` TX/MTX), `cboe` (`VIX`/`VXN`/`SKEW`/`VVIX`).
   - **FX & Optional Aggregators:** `ecb` (`[centralbank]`), `boc` (Bank of Canada 26 CAD pairs), `twelvedata` (keyed), `yfinance` (`[yfinance]`).
+- **One sync engine (`eod_market_data.sync`):** each task is fetched and stored on its own, so a failing source, series, or date never blocks the rest. "Not published yet" is a normal outcome, each source follows its own publication calendar, and history is backfilled once where the provider serves it.
+- **Honest freshness:** `eod-data status` and the `eod_status` tool compare every series with its publisher's normal schedule and report `degraded` only when data is overdue.
 - **Serving & MCP-as-a-library (`QueryService` & `mcp_server.register`):** Bounded, JSON-safe, closed-error-envelope query facade mountable onto any MCP server via `register(server, service)`.
 
 ## Installation
@@ -61,6 +63,9 @@ eod-data init --db market.sqlite3 --config examples/universe.json
 # Plan & sync missing EOD sessions
 eod-data sync --db market.sqlite3 --config examples/universe.json --dry-run
 
+# Is every source up to date? (exit 2 when one is overdue)
+eod-data status --db market.sqlite3
+
 # Audit cross-provider divergence, jumps, staleness, and FX coverage
 eod-data check --db market.sqlite3
 
@@ -68,6 +73,14 @@ eod-data check --db market.sqlite3
 eod-data export --db market.sqlite3 --out bars.csv
 eod-data snapshot --db market.sqlite3 --out market-snapshot.sqlite3
 ```
+
+`eod-data sync` stores everything it can fetch and exits `1` when at least one source failed; the JSON report names it.
+
+### Reading values
+
+- **Yields are decimal fractions:** `yield_pct` and `ytm_pct` hold `0.05` for 5 %, despite the suffix. `clean_price_pct` is percent of par (`99.5`). Query responses carry an explicit `unit`.
+- **FX:** `fx_rate(base, quote, on)` returns units of quote per base and always equals the last `fx_series` point. The newest observation wins, then your provider policy, then a direct quote over a cross.
+- **Dividends:** one row per instrument, ex-date, and provider; a regular and a special dividend on the same day are summed.
 
 ## License
 

@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -19,143 +18,11 @@ from .models import Batch, Identifier, MarketDataError
 from .quality import check_db
 from .read import ReadStore
 from .service import QueryService
-from .sources import (
-    AixSource,
-    AlphaVantageSource,
-    AsxSource,
-    AthexSource,
-    B3CotahistSource,
-    BankOfCanadaSource,
-    BisFxSource,
-    BoerseFrankfurtSource,
-    BoeYieldCurveSource,
-    CboeIndexSource,
-    CentralBankSeriesSource,
-    CmeTermSofrSource,
-    DtccSdrSwapsSource,
-    EcbExrSource,
-    EiaSpotSource,
-    EuronextSource,
-    HkexFuturesSource,
-    HkexSource,
-    HkmaSource,
-    ImfFxSource,
-    IndiaUdiffSource,
-    LseSource,
-    MofJgbSource,
-    NasdaqSource,
-    NyFedRatesSource,
-    RiksbankSwestrSource,
-    SgxSource,
-    ShfeIneFuturesSource,
-    TaifexSource,
-    TmxSource,
-    TreasurySource,
-    TwelveDataEquitySource,
-    TwelveDataFxSource,
-    TwelveDataSpotSource,
-    TwseSource,
-    WorldBankCommoditySource,
-    ZceFuturesSource,
-    plan_tasks,
-)
+from .sources import plan_tasks
+from .sources.registry import builtin_source as _builtin_source
+from .sources.registry import source_info
 from .symbology import DEFAULT_FX_SOURCE_POLICY, macro_preset_candidates, resolve, targets_from_instruments
-
-
-def _builtin_source(name: str, calendar: Any) -> Any:
-    if name == "lse":
-        return LseSource(calendar=calendar)
-    if name == "euronext":
-        return EuronextSource(calendar=calendar)
-    if name == "boerse_frankfurt":
-        return BoerseFrankfurtSource(calendar=calendar)
-    if name == "hkex":
-        return HkexSource(calendar=calendar)
-    if name == "hkex_futures":
-        return HkexFuturesSource()
-    if name == "nasdaq":
-        return NasdaqSource(calendar=calendar)
-    if name == "treasury":
-        return TreasurySource(mode="par")
-    if name == "treasury_real":
-        return TreasurySource(mode="real")
-    if name == "treasury_bills":
-        return TreasurySource(mode="bills")
-    if name == "nyfed":
-        return NyFedRatesSource()
-    if name == "dtcc_sdr":
-        return DtccSdrSwapsSource()
-    if name == "cme_sofr":
-        return CmeTermSofrSource()
-    if name == "boe_ois":
-        return BoeYieldCurveSource(mode="ois")
-    if name == "boe_gilts":
-        return BoeYieldCurveSource(mode="nominal")
-    if name == "boe_gilts_real":
-        return BoeYieldCurveSource(mode="real")
-    if name == "mof_jgb":
-        return MofJgbSource()
-    if name == "hkma_hibor":
-        return HkmaSource(mode="hibor")
-    if name == "hkma_fx":
-        return HkmaSource(mode="fx")
-    if name == "swestr":
-        return RiksbankSwestrSource()
-    if name == "imf_fx":
-        return ImfFxSource()
-    if name == "boc":
-        return BankOfCanadaSource(mode="fx")
-    if name == "boc_yields":
-        return BankOfCanadaSource(mode="yields")
-    if name == "boc_bcpi":
-        return BankOfCanadaSource(mode="bcpi")
-    if name == "eia_spot":
-        return EiaSpotSource()
-    if name in {"shfe", "ine"}:
-        return ShfeIneFuturesSource(venue=name)
-    if name == "zce":
-        return ZceFuturesSource()
-    if name == "worldbank_cmo":
-        return WorldBankCommoditySource()
-    if name == "cboe":
-        return CboeIndexSource()
-    if name in {"nse_cm", "bse_cm", "nse_fo"}:
-        return IndiaUdiffSource(venue=name)
-    if name == "b3":
-        return B3CotahistSource()
-    if name == "twse":
-        return TwseSource()
-    if name == "taifex":
-        return TaifexSource()
-    if name == "tmx":
-        return TmxSource(calendar=calendar)
-    if name == "sgx":
-        return SgxSource()
-    if name == "asx":
-        return AsxSource()
-    if name == "athex":
-        return AthexSource()
-    if name == "aix":
-        return AixSource()
-    if name == "alphavantage":
-        return AlphaVantageSource()
-    if name == "twelvedata":
-        return TwelveDataFxSource()
-    if name == "twelvedata_equity":
-        return TwelveDataEquitySource()
-    if name == "twelvedata_spot":
-        return TwelveDataSpotSource()
-    if name == "ecb":
-        return EcbExrSource()
-    if name == "bis":
-        return BisFxSource()
-    if name == "centralbank":
-        return CentralBankSeriesSource()
-    if name == "yfinance":
-        from .sources.yfinance import YFinanceSource
-
-        return YFinanceSource(calendar=calendar)
-    raise MarketDataError(f"Unknown built-in source: {name!r}", code="unknown_source")
+from .sync import run_sync, source_status
 
 
 def _cmd_init(args: argparse.Namespace) -> int:
@@ -234,74 +101,60 @@ def _cmd_sync(args: argparse.Namespace) -> int:
     now_utc = datetime.now(UTC)
     end_d = date.fromisoformat(args.end) if args.end else now_utc.date()
     start_d = date.fromisoformat(args.start) if args.start else (end_d - timedelta(days=args.lookback_days))
-    selected = set(args.source) if args.source else set(targets_by_source)
-    ro = ReadStore.open(args.db)
+    if args.source:
+        unknown = sorted(set(args.source) - set(targets_by_source))
+        if unknown:
+            raise MarketDataError(f"No tracked instrument uses source(s): {', '.join(unknown)}", code="unknown_source")
+        targets_by_source = {name: targets_by_source[name] for name in args.source}
+    out: dict[str, Any] = {"db": str(db.path), "start": start_d.isoformat(), "end": end_d.isoformat()}
 
-    planned: list[tuple[str, Any, list[Any]]] = []
-    for src_name in sorted(selected):
-        targets = targets_by_source.get(src_name, ())
-        if not targets:
-            continue
-        source = _builtin_source(src_name, cal)
-        tasks = plan_tasks(source, targets, start=start_d, end=end_d, store=ro, calendar=cal, now=now_utc)
-        planned.append((src_name, source, tasks))
-
-    report: dict[str, Any] = {"db": str(db.path), "start": start_d.isoformat(), "end": end_d.isoformat(), "sources": {}}
     if args.dry_run:
-        for src_name, _source, tasks in planned:
-            report["sources"][src_name] = {
-                "tasks": len(tasks),
-                "bars_upserted": 0,
-                "points_upserted": 0,
-                "dry_run": True,
-            }
-        print(json.dumps(report, indent=2))
+        ro = ReadStore.open(args.db)
+        planned: dict[str, Any] = {}
+        for name in sorted(targets_by_source):
+            tasks = plan_tasks(
+                _builtin_source(name, cal),
+                targets_by_source[name],
+                start=start_d,
+                end=end_d,
+                store=ro,
+                calendar=cal,
+                now=now_utc,
+                fallback_mic=source_info(name).calendar_mic,
+            )
+            planned[name] = {"tasks": len(tasks), "bars_upserted": 0, "points_upserted": 0, "dry_run": True}
+        print(json.dumps({**out, "sources": planned}, indent=2))
         return 0
 
-    def _fetch_source(source: Any, tasks: list[Any]) -> list[Any]:
-        return [source.fetch(task) for task in tasks]
+    report = run_sync(
+        db,
+        targets_by_source,
+        start=start_d,
+        end=end_d,
+        calendar=cal,
+        now=now_utc,
+        source_factory=_builtin_source,
+        workers=args.workers if args.workers > 0 else 6,
+    )
+    out["ok"] = not report.failed_sources
+    out["failed_sources"] = report.failed_sources
+    out["sources"] = {name: {**rep.to_dict(), "dry_run": False} for name, rep in report.sources.items()}
+    print(json.dumps(out, indent=2))
+    # Everything fetched is stored either way; the exit code tells a scheduler that a source needs attention.
+    return 1 if report.failed_sources else 0
 
-    runnable = [(src_name, source, tasks) for src_name, source, tasks in planned if tasks]
-    for src_name, _source, tasks in planned:
-        if not tasks:
-            report["sources"][src_name] = {
-                "tasks": 0,
-                "bars_upserted": 0,
-                "points_upserted": 0,
-                "dry_run": False,
-            }
 
-    max_workers = args.workers if args.workers > 0 else min(6, max(1, len(runnable)))
-    fetched_batches: dict[str, tuple[int, list[Any]]] = {}
-    if max_workers <= 1 or len(runnable) <= 1:
-        for src_name, source, tasks in runnable:
-            fetched_batches[src_name] = (len(tasks), _fetch_source(source, tasks))
-    else:
-        with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            future_map = {
-                pool.submit(_fetch_source, source, tasks): (src_name, len(tasks))
-                for src_name, source, tasks in runnable
-            }
-            for fut in as_completed(future_map):
-                src_name, n_tasks = future_map[fut]
-                fetched_batches[src_name] = (n_tasks, fut.result())
-
-    for src_name in sorted(fetched_batches):
-        n_tasks, batches = fetched_batches[src_name]
-        bars_n = 0
-        points_n = 0
-        for batch in batches:
-            res = db.ingest(batch)
-            bars_n += res.bars_upserted
-            points_n += res.points_upserted
-        report["sources"][src_name] = {
-            "tasks": n_tasks,
-            "bars_upserted": bars_n,
-            "points_upserted": points_n,
-            "dry_run": False,
-        }
-    print(json.dumps(report, indent=2))
-    return 0
+def _cmd_status(args: argparse.Namespace) -> int:
+    ro = ReadStore.open(args.db)
+    sources = source_status(
+        ro,
+        targets_from_instruments(ro.list_instruments()),
+        calendar=default_calendar(),
+        source_factory=_builtin_source,
+    )
+    overdue = [entry["source"] for entry in sources if entry["state"] == "overdue"]
+    print(json.dumps({"ok": not overdue, "overdue_sources": overdue, "sources": sources}, indent=2))
+    return 2 if overdue else 0
 
 
 def _cmd_check(args: argparse.Namespace) -> int:
@@ -367,19 +220,21 @@ def _ingest_candidate(db: MarketDB, cand: Any, *, sync_now: bool, lookback_days:
         now_utc = datetime.now(UTC)
         end_d = now_utc.date()
         start_d = end_d - timedelta(days=lookback_days)
-        ro = ReadStore.open(db.path)
-        tmap = targets_from_instruments([cand.to_instrument()])
-        bars_n = 0
-        pts_n = 0
-        for src_name, targets in tmap.items():
-            src = _builtin_source(src_name, cal)
-            for task in plan_tasks(src, targets, start=start_d, end=end_d, store=ro, calendar=cal, now=now_utc):
-                res = db.ingest(src.fetch(task))
-                bars_n += res.bars_upserted
-                pts_n += res.points_upserted
-        out["synced"] = True
-        out["bars_upserted"] = bars_n
-        out["points_upserted"] = pts_n
+        report = run_sync(
+            db,
+            targets_from_instruments([cand.to_instrument()]),
+            start=start_d,
+            end=end_d,
+            calendar=cal,
+            now=now_utc,
+            source_factory=_builtin_source,
+        )
+        reps = report.sources.values()
+        out["bars_upserted"] = sum(r.bars_upserted for r in reps)
+        out["points_upserted"] = sum(r.points_upserted for r in reps)
+        out["synced"] = any(r.ok for r in reps)
+        if report.failed_sources:
+            out["errors"] = {r.source: r.error for r in reps if not r.ok}
     return out
 
 
@@ -497,6 +352,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="Concurrent source fetch workers (0=auto up to 6, 1=sequential).",
     )
     p_sync.set_defaults(func=_cmd_sync)
+
+    p_stat = sub.add_parser("status", help="Show data freshness per source; exits 2 when a source is overdue.")
+    p_stat.add_argument("--db", type=Path, required=True, help="SQLite MarketDB path.")
+    p_stat.set_defaults(func=_cmd_status)
 
     p_chk = sub.add_parser("check", help="Run cross-provider reconciliation, jump, staleness, and FX checks.")
     p_chk.add_argument("--db", type=Path, required=True, help="SQLite MarketDB path.")

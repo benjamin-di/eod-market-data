@@ -483,10 +483,10 @@ def test_atomic_fx_export_schemas_and_permissions(tmp_path: Path) -> None:
     assert Decimal(aed_d2["eur_per"]) > 0
 
 
-def test_background_macro_sync_skips_backfill_for_venue_date_and_backfills_upgraded_boc(
+def test_background_macro_sync_backfills_history_once_except_daily_files(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Venue-date sources (dtcc_sdr) and yield sources never get 5-year lookback; upgraded BoC with 1 pair does."""
+    """Sources that serve history are filled once, also on upgraded databases; daily-file sources never are."""
     db_path = tmp_path / "sync_guard.db"
     db = MarketDB(db_path)
     db.ingest(
@@ -546,6 +546,8 @@ def test_background_macro_sync_skips_backfill_for_venue_date_and_backfills_upgra
                         Point("TWD/CAD", d, "boc", "fx_rate", 0.043),
                     ),
                 )
+            if self.src_name == "boc_yields":
+                return Batch(source="boc", points=(Point("BOC_PAR:10Y", task.end_date, "boc", "yield_pct", 0.03),))
             return Batch(source=self.name)
 
     import eod_market_data.mcp_app as mcp_app_mod
@@ -555,18 +557,19 @@ def test_background_macro_sync_skips_backfill_for_venue_date_and_backfills_upgra
     syncer = BackgroundMacroSync(db_path, lookback_days=14, initial_lookback_days=1825)
     syncer.sync_once()
 
-    # dtcc_sdr (venue_date) and boc_yields (non-FX) stay within lookback_days=14
+    # dtcc_sdr serves one file per day, so it stays within lookback_days=14
     assert len(spans_by_source.get("dtcc_sdr", [])) <= 15
     assert all(s == 0 for s in spans_by_source.get("dtcc_sdr", []))
+    # Both BoC feeds are filled 5 years back even though the database already held recent BoC data
     assert len(spans_by_source["boc_yields"]) == 1
-    assert spans_by_source["boc_yields"][0] <= 14
-    # boc had only 1 FX series (USD/CAD) -> triggered 1825-day backfill once to fetch all 27 pairs
+    assert spans_by_source["boc_yields"][0] >= 1800
     assert spans_by_source["boc"][0] >= 1800
 
-    # Next cycle: boc now has >=2 FX series -> drops back to routine lookback_days <= 14
+    # Next cycle: the completed backfill is remembered, so only the routine window is fetched
     spans_by_source.clear()
     syncer.sync_once()
     assert spans_by_source["boc"][0] <= 14
+    assert spans_by_source["boc_yields"][0] <= 14
 
 
 def test_pivot_triangulation_respects_provider_policy_over_pivot_order(tmp_path: Path) -> None:

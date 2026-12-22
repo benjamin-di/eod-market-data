@@ -129,9 +129,30 @@ FROM eod_points
 WHERE field = 'yield_pct';
 """
 
+# Operational state, not part of the versioned data contract: created on write-open, ignored by older
+# readers, and optional for new ones, so releases on either side of 0.12 share a database.
+SOURCE_HEALTH_SQL = """
+CREATE TABLE IF NOT EXISTS source_health (
+    source               TEXT PRIMARY KEY,
+    last_attempt_at      TEXT NOT NULL,
+    last_success_at      TEXT,
+    last_error_at        TEXT,
+    last_error_code      TEXT NOT NULL DEFAULT '',
+    last_error           TEXT NOT NULL DEFAULT '',
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    backfilled_from      TEXT
+) STRICT, WITHOUT ROWID
+"""
+
 
 def ensure_schema(conn: sqlite3.Connection) -> None:
     """Initialize or verify the SQLite schema version and application_id."""
+    _ensure_versioned_schema(conn)
+    conn.execute(SOURCE_HEALTH_SQL)
+    conn.commit()
+
+
+def _ensure_versioned_schema(conn: sqlite3.Connection) -> None:
     app_id = int(conn.execute("PRAGMA application_id").fetchone()[0])
     version = int(conn.execute("PRAGMA user_version").fetchone()[0])
     if version == 0 and app_id == 0:

@@ -8,7 +8,7 @@ import math
 from datetime import date, datetime
 
 from ..models import Bar, Batch, ProviderSchemaError, ValidationError
-from .base import FetchTask, http_get_bytes, sha256_bytes
+from .base import FetchTask, RowAudit, http_get_bytes, sha256_bytes
 
 CBOE_INDICES: dict[str, str] = {
     "VIX": "VIX_History.csv",
@@ -46,6 +46,7 @@ def parse_cboe_index_csv(
         raise ProviderSchemaError(f"Cboe index CSV missing close column: {reader.fieldnames!r}")
 
     bars: list[Bar] = []
+    audit = RowAudit()
     for row in reader:
         raw_d = (row.get("DATE") or "").strip()
         if not raw_d:
@@ -54,11 +55,10 @@ def parse_cboe_index_csv(
             d = datetime.strptime(raw_d, "%m/%d/%Y").date()
         except ValueError:
             d = date.fromisoformat(raw_d[:10])
-        if start and d < start:
+        if (start and d < start) or (end and d > end):
+            audit.understood += 1
             continue
-        if end and d > end:
-            continue
-        close = _opt_pos(row.get(close_col))
+        close = audit.number(row.get(close_col), positive=True)
         if close is None:
             continue
         open_v = _opt_pos(row.get("OPEN"))
@@ -82,7 +82,7 @@ def parse_cboe_index_csv(
             )
         )
     if not bars:
-        raise ProviderSchemaError(f"Cboe CSV returned no observations for {instrument_id}")
+        raise audit.empty_error(f"Cboe CSV returned no observations for {instrument_id}")
     bars.sort(key=lambda b: b.trade_date)
     return Batch(source="cboe", bars=tuple(bars), payload_sha256=payload_sha256)
 

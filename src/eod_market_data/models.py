@@ -20,6 +20,16 @@ POINT_FIELDS: frozenset[str] = frozenset(
         "ytm_pct",
     }
 )
+# How to read `value` for each point field. Yields are fractions despite the historical `_pct` suffix.
+POINT_FIELD_UNITS: dict[str, str] = {
+    "fx_rate": "quote_per_base",
+    "yield_pct": "decimal_fraction",
+    "ytm_pct": "decimal_fraction",
+    "clean_price_pct": "percent_of_par",
+    "nav": "currency",
+    "market_cap": "currency",
+    "shares_outstanding": "shares",
+}
 NEGATIVE_ALLOWED_FIELDS: frozenset[str] = frozenset({"yield_pct", "ytm_pct"})
 ACTION_KINDS: frozenset[str] = frozenset({"split", "dividend"})
 ACTION_UNIT_BASES: frozenset[str] = frozenset({"as_traded", "split_adjusted"})
@@ -69,8 +79,21 @@ class ProviderRateLimitError(ProviderError):
     code = "provider_rate_limit"
 
 
+class ProviderNoDataError(ProviderSchemaError):
+    """The provider answered correctly but has nothing (yet) for the requested dates.
+
+    Subclasses `ProviderSchemaError` so callers written before 0.12 keep catching it.
+    """
+
+    code = "provider_no_data"
+
+
 class ProviderUnavailableError(ProviderError):
     code = "provider_unavailable"
+
+    def __init__(self, message: str, *, code: str | None = None, status_code: int | None = None) -> None:
+        super().__init__(message, code=code)
+        self.status_code = status_code
 
 
 def _require_non_empty(value: str, name: str) -> str:

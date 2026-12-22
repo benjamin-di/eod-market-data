@@ -6,8 +6,8 @@ import csv
 import io
 from datetime import date, datetime
 
-from ..models import Batch, Point, ProviderSchemaError
-from .base import FetchTask, http_get_bytes, sha256_bytes
+from ..models import Batch, Point, ProviderNoDataError, ProviderSchemaError, ProviderUnavailableError
+from .base import FetchTask, RowAudit, http_get_bytes, sha256_bytes
 
 TREASURY_CSV_URLS: dict[str, str] = {
     "par": (
@@ -70,19 +70,23 @@ def parse_treasury_csv(
     reader = csv.DictReader(io.StringIO(text.lstrip("\ufeff")))
     if not reader.fieldnames or "Date" not in reader.fieldnames:
         raise ProviderSchemaError("US Treasury CSV missing Date column")
+    if not set(TENOR_LABEL_MAP) & set(reader.fieldnames):
+        raise ProviderSchemaError(f"US Treasury CSV has no known tenor column: {reader.fieldnames!r}")
     points: list[Point] = []
+    audit = RowAudit()
     for row in reader:
         raw_date = (row.get("Date") or "").strip()
         if not raw_date:
             continue
         d = datetime.strptime(raw_date, "%m/%d/%Y").date()
-        if start and d < start:
-            continue
-        if end and d > end:
+        if (start and d < start) or (end and d > end):
+            audit.understood += 1
             continue
         for col, tenor in TENOR_LABEL_MAP.items():
-            raw_val = (row.get(col) or "").strip()
-            if not raw_val:
+            if col not in row:
+                continue
+            val = audit.number(row[col])
+            if val is None:
                 continue
             points.append(
                 Point(
@@ -90,11 +94,11 @@ def parse_treasury_csv(
                     trade_date=d,
                     provider="treasury",
                     field="yield_pct",
-                    value=float(raw_val) / 100.0,
+                    value=val / 100.0,
                 )
             )
     if not points:
-        raise ProviderSchemaError("US Treasury CSV returned no yield observations")
+        raise audit.empty_error("US Treasury CSV returned no yield observations")
     return Batch(source="treasury", points=tuple(points), payload_sha256=payload_sha256)
 
 
@@ -119,14 +123,23 @@ class TreasurySource:
         last_hash = ""
         template = TREASURY_CSV_URLS[self.mode]
         for year in years:
-            raw = self._get_bytes(template.format(year=year), timeout=20.0)
-            last_hash = sha256_bytes(raw)
-            batch = parse_treasury_csv(
-                raw.decode("utf-8", "replace"),
-                curve_id=self.curve_id,
-                start=task.start_date,
-                end=task.end_date,
-                payload_sha256=last_hash,
-            )
+            try:
+                raw = self._get_bytes(template.format(year=year), timeout=20.0)
+                last_hash = sha256_bytes(raw)
+                batch = parse_treasury_csv(
+                    raw.decode("utf-8", "replace"), curve_id=self.curve_id, start=task.start_date, end=task.end_date
+                )
+            except ProviderNoDataError:
+                continue
+            except ProviderUnavailableError as exc:
+                # The file for a new year appears with its first business day, not on New Year's Day.
+                if exc.status_code == 404 and (year, 1) == (task.end_date.year, task.end_date.month):
+                    continue
+                raise
             all_points.extend(batch.points)
+        if not all_points:
+            raise ProviderNoDataError(
+                f"US Treasury has not published {self.curve_id} for "
+                f"{task.start_date.isoformat()}..{task.end_date.isoformat()} yet"
+            )
         return Batch(source=self.name, points=tuple(all_points), payload_sha256=last_hash)

@@ -8,6 +8,7 @@ from .actions import adjust_bars, split_divisors
 from .db import MarketDB
 from .models import (
     ADJUSTMENT_BASES,
+    POINT_FIELD_UNITS,
     POINT_FIELDS,
     PRICE_UNITS,
     Bar,
@@ -22,6 +23,7 @@ from .models import (
     MarketDataError,
     Point,
     ProviderError,
+    ProviderNoDataError,
     ProviderRateLimitError,
     ProviderSchemaError,
     ProviderUnavailableError,
@@ -34,11 +36,12 @@ from .models import (
 from .read import ReadStore
 from .service import QueryService
 
-__version__ = "0.11.1"
+__version__ = "0.12.0"
 
 __all__ = [
     "ADJUSTMENT_BASES",
     "POINT_FIELDS",
+    "POINT_FIELD_UNITS",
     "PRICE_UNITS",
     "Bar",
     "BasisMismatchError",
@@ -53,6 +56,7 @@ __all__ = [
     "MarketDataError",
     "Point",
     "ProviderError",
+    "ProviderNoDataError",
     "ProviderRateLimitError",
     "ProviderSchemaError",
     "ProviderUnavailableError",

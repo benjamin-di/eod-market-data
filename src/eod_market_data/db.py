@@ -8,17 +8,43 @@ import sqlite3
 import tempfile
 from collections.abc import Sequence
 from contextlib import closing
-from datetime import UTC, datetime
+from dataclasses import replace
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 from .models import (
     BasisMismatchError,
     Batch,
+    CorporateAction,
     IngestResult,
     SnapshotError,
     ValidationError,
 )
 from .schema import ensure_schema
+
+
+def _merge_same_day_actions(actions: Sequence[CorporateAction]) -> list[CorporateAction]:
+    """Collapse a provider's same-day actions into the one row the schema keys on.
+
+    Distinct dividends (a regular plus a special) are summed; exact repeats count once. Anything that
+    cannot be added up is rejected, because the later row would otherwise silently replace the earlier.
+    """
+    merged: dict[tuple[str, date, str, str], CorporateAction] = {}
+    for act in dict.fromkeys(actions):
+        key = (act.instrument_id, act.action_date, act.kind, act.provider)
+        prev = merged.get(key)
+        if prev is None:
+            merged[key] = act
+            continue
+        same_terms = (prev.currency, prev.unit_basis, prev.status) == (act.currency, act.unit_basis, act.status)
+        if act.kind != "dividend" or not same_terms:
+            raise ValidationError(
+                f"Conflicting {act.kind} actions for {act.instrument_id} on {act.action_date} from {act.provider!r}"
+            )
+        assert prev.amount is not None and act.amount is not None
+        pay_date = prev.pay_date if prev.pay_date == act.pay_date else None
+        merged[key] = replace(prev, amount=prev.amount + act.amount, pay_date=pay_date)
+    return list(merged.values())
 
 
 class MarketDB:
@@ -237,7 +263,7 @@ class MarketDB:
                     )
 
                 # 7. Upsert corporate actions
-                for act in batch.actions:
+                for act in _merge_same_day_actions(batch.actions):
                     conn.execute(
                         """
                         INSERT INTO corporate_actions (
@@ -284,7 +310,57 @@ class MarketDB:
                 )
             except Exception:
                 conn.rollback()
+                self._insert_failed_run(conn, batch.source, started_at, batch.payload_sha256)
                 raise
+
+    @staticmethod
+    def _insert_failed_run(conn: sqlite3.Connection, source: str, started_at: str, payload_sha256: str = "") -> None:
+        conn.execute(
+            "INSERT INTO ingest_runs (source, started_at, payload_sha256, status) VALUES (?, ?, ?, 'failed')",
+            (source, started_at, payload_sha256),
+        )
+        conn.commit()
+
+    def record_source_attempt(
+        self,
+        source: str,
+        *,
+        at: datetime,
+        error_code: str = "",
+        error: str = "",
+        backfilled_from: date | None = None,
+    ) -> None:
+        """Persist the outcome of one sync attempt for `source` (success when `error_code` is empty)."""
+        stamp = at.astimezone(UTC).isoformat(timespec="seconds")
+        failed = bool(error_code)
+        with closing(self._connect()) as conn:
+            conn.execute(
+                """
+                INSERT INTO source_health (
+                    source, last_attempt_at, last_success_at, last_error_at,
+                    last_error_code, last_error, consecutive_failures, backfilled_from
+                ) VALUES (:source, :at, :ok_at, :err_at, :code, :error, :failed, :backfilled)
+                ON CONFLICT(source) DO UPDATE SET
+                    last_attempt_at      = excluded.last_attempt_at,
+                    last_success_at      = COALESCE(excluded.last_success_at, last_success_at),
+                    last_error_at        = COALESCE(excluded.last_error_at, last_error_at),
+                    last_error_code      = excluded.last_error_code,
+                    last_error           = excluded.last_error,
+                    consecutive_failures = CASE WHEN :failed THEN consecutive_failures + 1 ELSE 0 END,
+                    backfilled_from      = COALESCE(excluded.backfilled_from, backfilled_from)
+                """,
+                {
+                    "source": source,
+                    "at": stamp,
+                    "ok_at": None if failed else stamp,
+                    "err_at": stamp if failed else None,
+                    "code": error_code,
+                    "error": error[:300],
+                    "failed": int(failed),
+                    "backfilled": backfilled_from.isoformat() if backfilled_from else None,
+                },
+            )
+            conn.commit()
 
     def export_snapshot(self, dest: str | Path, *, overwrite: bool = False) -> Path:
         """Create an atomic, self-contained DELETE-journal snapshot safe for `immutable=1` / `:ro` mounts."""

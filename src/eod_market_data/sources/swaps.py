@@ -6,14 +6,15 @@ import csv
 import io
 import json
 import math
+import re
 import statistics
 import xml.etree.ElementTree as ET
 import zipfile
 import zlib
 from datetime import date, timedelta
 
-from ..models import Batch, Point, ProviderSchemaError, ValidationError
-from .base import FetchTask, http_get_bytes, sha256_bytes, unzip_single_text
+from ..models import Batch, Point, ProviderNoDataError, ProviderSchemaError, ValidationError
+from .base import FetchTask, RowAudit, http_get_bytes, no_rows_error, sha256_bytes, unzip_single_text
 
 DTCC_SDR_URL = (
     "https://pddata.dtcc.com/ppd/api/report/cumulative/cftc/CFTC_CUMULATIVE_RATES_{year}_{month:02d}_{day:02d}.zip"
@@ -22,6 +23,12 @@ CME_SOFR_URL = "https://www.cmegroup.com/services/sofr-strip-rates/"
 BOE_YIELD_CURVE_ZIP_URL = (
     "https://www.bankofengland.co.uk/-/media/boe/files/statistics/yield-curves/latest-yield-curve-data.zip"
 )
+
+BOE_ARCHIVE_URL = "https://www.bankofengland.co.uk/-/media/boe/files/statistics/yield-curves/{name}.zip"
+_BOE_ARCHIVE_YEARS_RE = re.compile(r"_(\d{4}) to (\d{4}|present)\.xlsx$")
+_BOE_ARCHIVE_FIRST_YEAR = 2016  # earlier OIS workbooks use a different sheet layout
+_CELL_COLUMN_RE = re.compile(r"[A-Z]{1,3}")
+_BOE_MAX_XLSX_BYTES = 32 * 1024 * 1024
 
 SWAP_TENOR_YEARS: dict[int, str] = {
     1: "1Y",
@@ -35,10 +42,11 @@ SWAP_TENOR_YEARS: dict[int, str] = {
     30: "30Y",
 }
 
-BOE_CURVE_FILES: dict[str, tuple[str, str, str]] = {
-    "ois": ("OIS daily data current month.xlsx", "4. spot curve", "BOE_OIS"),
-    "nominal": ("GLC Nominal daily data current month.xlsx", "4. spot curve", "BOE_GILT_NOM"),
-    "real": ("GLC Real daily data current month.xlsx", "4. spot curve", "BOE_GILT_REAL"),
+# mode -> (current-month workbook, sheet, curve id, archive zip stem)
+BOE_CURVE_FILES: dict[str, tuple[str, str, str, str]] = {
+    "ois": ("OIS daily data current month.xlsx", "4. spot curve", "BOE_OIS", "oisddata"),
+    "nominal": ("GLC Nominal daily data current month.xlsx", "4. spot curve", "BOE_GILT_NOM", "glcnominalddata"),
+    "real": ("GLC Real daily data current month.xlsx", "4. spot curve", "BOE_GILT_REAL", "glcrealddata"),
 }
 
 _XLSX_NS = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
@@ -115,7 +123,9 @@ def parse_dtcc_sdr_rates_csv(
             )
         )
     if not points:
-        raise ProviderSchemaError(f"DTCC SDR CSV yielded no qualifying swap tenors on {session.isoformat()}")
+        raise no_rows_error(
+            f"DTCC SDR CSV yielded no qualifying swap tenors on {session.isoformat()}", recognized=bool(buckets)
+        )
     return Batch(source="dtcc_sdr", points=tuple(points), payload_sha256=payload_sha256)
 
 
@@ -153,6 +163,7 @@ def parse_cme_term_sofr(
     if not isinstance(payload, dict) or not isinstance(payload.get("resultsStrip"), list):
         raise ProviderSchemaError("CME SOFR strip payload missing resultsStrip")
     points: list[Point] = []
+    audit = RowAudit()
     for row in payload["resultsStrip"]:
         if not isinstance(row, dict) or not row.get("date"):
             continue
@@ -160,28 +171,30 @@ def parse_cme_term_sofr(
             d = date.fromisoformat(str(row["date"])[:10])
         except ValueError:
             continue
-        if start and d < start:
+        if (start and d < start) or (end and d > end):
+            audit.understood += 1
             continue
-        if end and d > end:
-            continue
-        fixings = (row.get("rates") or {}).get("sofrRatesFixing") or []
+        rates = row.get("rates")
+        fixings = rates.get("sofrRatesFixing") if isinstance(rates, dict) else None
+        if not isinstance(fixings, list):
+            audit.rejected += 1
+            fixings = []
         for fix in fixings:
-            term = str(fix.get("term") or "").strip().upper()
-            raw_p = str(fix.get("price") or "").strip()
-            if not term or not raw_p or raw_p == "-":
+            if not isinstance(fix, dict) or not fix.get("term") or "price" not in fix:
+                audit.rejected += 1
                 continue
-            val = float(raw_p)
-            if math.isfinite(val):
+            val = audit.number(fix["price"])
+            if val is not None:
+                term = str(fix["term"]).strip().upper()
                 points.append(Point(f"CME_SOFR:{term}", d, "cme_sofr", "yield_pct", val / 100.0))
         for json_key, tenor in (("average30day", "AVG30D"), ("average90day", "AVG90D"), ("average180day", "AVG180D")):
-            raw_v = row.get(json_key)
-            if raw_v is None or isinstance(raw_v, bool) or str(raw_v).strip() in {"", "-"}:
+            if json_key not in row:
                 continue
-            val = float(raw_v)
-            if math.isfinite(val):
+            val = audit.number(row[json_key])
+            if val is not None:
                 points.append(Point(f"CME_SOFR:{tenor}", d, "cme_sofr", "yield_pct", val / 100.0))
     if not points:
-        raise ProviderSchemaError("CME SOFR strip returned no observations in requested range")
+        raise audit.empty_error("CME SOFR strip returned no observations in requested range")
     return Batch(source="cme_sofr", points=tuple(points), payload_sha256=payload_sha256)
 
 
@@ -210,6 +223,28 @@ class CmeTermSofrSource:
             end=task.end_date,
             payload_sha256=sha256_bytes(raw),
         )
+
+
+def _zip_names(raw_zip: bytes) -> list[str]:
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw_zip)) as zf:
+            return zf.namelist()
+    except zipfile.BadZipFile as exc:
+        raise ProviderSchemaError(f"Invalid BoE ZIP archive: {exc}") from exc
+
+
+def _unzip_member(raw_zip: bytes, name: str) -> bytes:
+    """Read one workbook from a BoE ZIP within the size cap."""
+    if name not in _zip_names(raw_zip):
+        raise ProviderSchemaError(f"BoE ZIP missing {name!r}")
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw_zip)) as zf, zf.open(name) as member:
+            data = member.read(_BOE_MAX_XLSX_BYTES + 1)
+    except (zipfile.BadZipFile, zlib.error, EOFError, RuntimeError) as exc:
+        raise ProviderSchemaError(f"Corrupt BoE ZIP member {name!r}: {exc}") from exc
+    if len(data) > _BOE_MAX_XLSX_BYTES:
+        raise ProviderSchemaError(f"BoE XLSX {name!r} exceeds size cap")
+    return data
 
 
 def _parse_safe_xml(data: bytes) -> ET.Element:
@@ -271,6 +306,13 @@ def _read_xlsx_sheet_rows(
         for row_el in sh_xml.findall(".//m:row", _XLSX_NS):
             cells: list[str] = []
             for c_el in row_el.findall("m:c", _XLSX_NS):
+                # Blank cells may be left out, so the reference ("C7") decides the column, not the order.
+                ref = _CELL_COLUMN_RE.match(c_el.attrib.get("r", ""))
+                if ref is not None:
+                    column = 0
+                    for letter in ref.group():
+                        column = column * 26 + ord(letter) - 64
+                    cells.extend([""] * (column - 1 - len(cells)))
                 v_el = c_el.find("m:v", _XLSX_NS)
                 if v_el is None or v_el.text is None:
                     cells.append("")
@@ -313,6 +355,7 @@ def parse_boe_curve_xlsx(
         raise ProviderSchemaError("BoE yield curve XLSX missing 'years:' header row")
 
     points: list[Point] = []
+    audit = RowAudit()
     for row in rows[data_start:]:
         if not row or not row[0].strip():
             continue
@@ -323,21 +366,17 @@ def parse_boe_curve_xlsx(
         if serial < 30000:
             continue
         d = _EXCEL_EPOCH + timedelta(days=serial)
-        if start and d < start:
-            continue
-        if end and d > end:
+        if (start and d < start) or (end and d > end):
+            audit.understood += 1
             continue
         for tenor, raw_v in zip(tenors, row[1:], strict=False):
-            if not tenor or not raw_v.strip():
+            if not tenor:
                 continue
-            try:
-                val = float(raw_v.strip())
-            except ValueError:
-                continue
-            if math.isfinite(val):
+            val = audit.number(raw_v)
+            if val is not None:
                 points.append(Point(f"{curve_id}:{tenor}", d, "boe_curves", "yield_pct", val / 100.0))
     if not points:
-        raise ProviderSchemaError(f"BoE yield curve XLSX returned no observations for {curve_id}")
+        raise audit.empty_error(f"BoE yield curve XLSX returned no observations for {curve_id}")
     return Batch(source="boe_curves", points=tuple(points), payload_sha256=payload_sha256)
 
 
@@ -354,25 +393,48 @@ class BoeYieldCurveSource:
         self.mode = mode
         self._get_bytes = get_bytes
 
-    def fetch(self, task: FetchTask) -> Batch:
-        fname, sheet, curve_id = BOE_CURVE_FILES[self.mode]
-        raw_zip = self._get_bytes(BOE_YIELD_CURVE_ZIP_URL, headers={"User-Agent": "Mozilla/5.0"}, timeout=30.0)
-        h = sha256_bytes(raw_zip)
+    def _workbook_points(
+        self, raw_zip: bytes, name: str, start: date | None = None, end: date | None = None
+    ) -> tuple[Point, ...]:
+        """Parse one workbook; empty when it holds nothing for the window, an error when it is unreadable."""
+        _fname, sheet, curve_id, _archive = BOE_CURVE_FILES[self.mode]
         try:
-            with zipfile.ZipFile(io.BytesIO(raw_zip)) as zf:
-                if fname not in zf.namelist():
-                    raise ProviderSchemaError(f"BoE ZIP missing {fname!r}")
-                info = zf.getinfo(fname)
-                if info.file_size > 32 * 1024 * 1024:
-                    raise ProviderSchemaError(f"BoE XLSX {fname!r} exceeds size cap")
-                xlsx_bytes = zf.read(info)
-        except zipfile.BadZipFile as exc:
-            raise ProviderSchemaError(f"Invalid BoE ZIP archive: {exc}") from exc
-        return parse_boe_curve_xlsx(
-            xlsx_bytes,
-            sheet_name=sheet,
-            curve_id=curve_id,
-            start=task.start_date,
-            end=task.end_date,
-            payload_sha256=h,
-        )
+            return parse_boe_curve_xlsx(
+                _unzip_member(raw_zip, name), sheet_name=sheet, curve_id=curve_id, start=start, end=end
+            ).points
+        except ProviderNoDataError:
+            return ()
+
+    def _archive_points(self, start: date, end: date) -> list[Point]:
+        """Read the multi-year archive workbooks that overlap `[start, end]`; every year must have one."""
+        url = BOE_ARCHIVE_URL.format(name=BOE_CURVE_FILES[self.mode][3])
+        raw = self._get_bytes(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=60.0)
+        missing = set(range(max(start.year, _BOE_ARCHIVE_FIRST_YEAR), end.year + 1))
+        points: list[Point] = []
+        for name in _zip_names(raw):
+            m = _BOE_ARCHIVE_YEARS_RE.search(name)
+            if m is None or int(m.group(1)) < _BOE_ARCHIVE_FIRST_YEAR:
+                continue
+            last_year = end.year if m.group(2) == "present" else int(m.group(2))
+            covered = set(range(max(int(m.group(1)), start.year), min(last_year, end.year) + 1))
+            if covered:
+                missing -= covered
+                points.extend(self._workbook_points(raw, name, start, end))
+        if missing:
+            raise ProviderSchemaError(f"BoE archive holds no workbook for {sorted(missing)}")
+        return points
+
+    def fetch(self, task: FetchTask) -> Batch:
+        raw = self._get_bytes(BOE_YIELD_CURVE_ZIP_URL, headers={"User-Agent": "Mozilla/5.0"}, timeout=30.0)
+        fname = BOE_CURVE_FILES[self.mode][0]
+        # The "latest" workbook starts with this month; anything older is only in the archive.
+        first = min((p.trade_date for p in self._workbook_points(raw, fname)), default=date.max)
+        wanted = self._workbook_points(raw, fname, task.start_date, task.end_date)
+        if task.start_date < first:
+            older = self._archive_points(task.start_date, task.end_date)
+            wanted = (*(p for p in older if p.trade_date < first), *wanted)
+        if not wanted:
+            raise ProviderNoDataError(
+                f"BoE has not published {task.start_date.isoformat()}..{task.end_date.isoformat()} yet"
+            )
+        return Batch(source=self.name, points=wanted, payload_sha256=sha256_bytes(raw))

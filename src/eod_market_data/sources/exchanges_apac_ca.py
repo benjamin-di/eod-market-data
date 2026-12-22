@@ -7,7 +7,7 @@ import math
 from datetime import UTC, date, datetime, timedelta
 
 from ..calendars import SessionCalendar, WeekdaySessionCalendar
-from ..models import Bar, Batch, ProviderSchemaError, ValidationError
+from ..models import Bar, Batch, ProviderNoDataError, ProviderSchemaError, ValidationError
 from .base import FetchTask, http_get_bytes, http_post_json_bytes, sha256_bytes
 
 TMX_GRAPHQL_URL = "https://app-money.tmx.com/graphql"
@@ -78,7 +78,7 @@ def parse_tmx_timeseries(
             )
         )
     if not bars:
-        raise ProviderSchemaError(f"TMX returned no completed sessions for {instrument_id} in {start}..{end}")
+        raise ProviderNoDataError(f"TMX returned no completed sessions for {instrument_id} in {start}..{end}")
     return Batch(source="tmx", bars=tuple(bars), payload_sha256=payload_sha256)
 
 

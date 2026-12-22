@@ -4,13 +4,12 @@ from __future__ import annotations
 
 import csv
 import io
-import math
 from collections.abc import Iterable
 from datetime import date, datetime
 from typing import Any
 
-from ..models import Batch, Point, ProviderSchemaError, ProviderUnavailableError, ValidationError
-from .base import FetchTask, http_get_bytes, sha256_bytes
+from ..models import Batch, Point, ProviderNoDataError, ProviderSchemaError, ProviderUnavailableError, ValidationError
+from .base import FetchTask, RowAudit, http_get_bytes, sha256_bytes
 
 ECB_EXR_URL = (
     "https://data-api.ecb.europa.eu/service/data/EXR/D..EUR.SP00.A?startPeriod={start}&endPeriod={end}&format=csvdata"
@@ -50,12 +49,16 @@ def parse_ecb_exr_csv(
         raise ProviderSchemaError("ECB EXR CSV missing required CURRENCY/TIME_PERIOD/OBS_VALUE columns")
     allowed = {c.strip().upper() for c in currencies} if currencies else None
     points: list[Point] = []
+    audit = RowAudit()
     seen: set[tuple[str, date]] = set()
+    seen_row = False
     for row in reader:
+        seen_row = True
         ccy = (row.get("CURRENCY") or "").strip().upper()
         if len(ccy) != 3 or not ccy.isalpha() or ccy == "EUR":
             continue
         if allowed is not None and ccy not in allowed:
+            audit.understood += 1
             continue
         raw_d = (row.get("TIME_PERIOD") or "").strip()
         if not raw_d:
@@ -64,18 +67,11 @@ def parse_ecb_exr_csv(
             d = date.fromisoformat(raw_d[:10])
         except ValueError:
             continue
-        if start and d < start:
+        if (start and d < start) or (end and d > end):
+            audit.understood += 1
             continue
-        if end and d > end:
-            continue
-        raw_v = (row.get("OBS_VALUE") or "").strip()
-        if not raw_v:
-            continue
-        try:
-            val = float(raw_v)
-        except ValueError:
-            continue
-        if not math.isfinite(val) or val <= 0:
+        val = audit.number(row.get("OBS_VALUE"), positive=True)
+        if val is None:
             continue
         key = (ccy, d)
         if key in seen:
@@ -83,7 +79,7 @@ def parse_ecb_exr_csv(
         seen.add(key)
         points.append(Point(series_id=f"EUR/{ccy}", trade_date=d, provider="ecb", field="fx_rate", value=val))
     if not points:
-        raise ProviderSchemaError("ECB EXR CSV returned no observations in requested range")
+        raise audit.empty_error("ECB EXR CSV returned no observations in requested range", nothing_sent=not seen_row)
     return Batch(source="ecb", points=tuple(points), payload_sha256=payload_sha256)
 
 
@@ -111,7 +107,11 @@ class EcbExrSource:
             if not is_bulk and ccys:
                 requested = ccys
         url = ECB_EXR_URL.format(start=task.start_date.isoformat(), end=task.end_date.isoformat())
-        raw = self._get_bytes(url, headers={"Accept": "text/csv"}, timeout=30.0)
+        raw = self._get_bytes(url, headers={"Accept": "text/csv"}, timeout=60.0)
+        if not raw.strip():  # the ECB answers an empty window with an empty 200
+            raise ProviderNoDataError(
+                f"ECB has not published {task.start_date.isoformat()}..{task.end_date.isoformat()} yet"
+            )
         return parse_ecb_exr_csv(
             raw.decode("utf-8", "replace"),
             currencies=requested,

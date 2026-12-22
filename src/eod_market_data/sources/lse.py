@@ -7,7 +7,7 @@ from datetime import UTC, date, datetime
 from decimal import Decimal
 
 from ..calendars import SessionCalendar, WeekdaySessionCalendar
-from ..models import Bar, Batch, ProviderSchemaError, ValidationError
+from ..models import Bar, Batch, ProviderNoDataError, ProviderSchemaError, ValidationError
 from .base import FetchTask, http_get_bytes, sha256_bytes
 
 ENDPOINT = "https://apidata.londonstockexchange.com"
@@ -59,6 +59,8 @@ def parse_lse_apidata(
     cls_dt_raw = pricing.get("OFF_CLS_DT")
     if not isinstance(cls_dt_raw, str) or not cls_dt_raw.strip():
         raise ProviderSchemaError("LSE pricing missing OFF_CLS_DT")
+    if cls_dt_raw.strip() == "-":  # blanked from the pre-market reset until the next official close
+        raise ProviderNoDataError(f"LSE is not currently publishing an official close for {tidm}")
     try:
         cls_date = datetime.strptime(cls_dt_raw.strip(), "%d %B %Y").date()
     except ValueError as exc:

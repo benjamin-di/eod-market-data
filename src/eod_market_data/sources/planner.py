@@ -6,12 +6,12 @@ from collections.abc import Sequence
 from datetime import UTC, date, datetime, timedelta
 
 from ..calendars import SessionCalendar
-from ..models import POINT_FIELDS
+from ..models import POINT_FIELDS, InstrumentNotFoundError
 from ..read import ReadStore
 from .base import FetchTarget, FetchTask, PullSource
 
 
-def _point_series_candidates(tgt: FetchTarget) -> tuple[str, ...]:
+def point_series_candidates(tgt: FetchTarget) -> tuple[str, ...]:
     candidates: list[str] = [tgt.instrument_id]
     if tgt.instrument_id.startswith("FX:"):
         candidates.append(tgt.instrument_id[3:])
@@ -23,7 +23,7 @@ def _point_series_candidates(tgt: FetchTarget) -> tuple[str, ...]:
     return tuple(dict.fromkeys(candidates))
 
 
-def _point_provider_for(source_name: str, tgt: FetchTarget) -> str:
+def point_provider_for(source_name: str, tgt: FetchTarget) -> str:
     if source_name == "boc_yields":
         return "boc"
     if source_name == "centralbank" and ":" in tgt.symbol:
@@ -31,11 +31,16 @@ def _point_provider_for(source_name: str, tgt: FetchTarget) -> str:
     return source_name
 
 
-def completed_session_for(mic: str | None, calendar: SessionCalendar, now: datetime) -> date:
-    """Return the latest completed venue session as of aware UTC `now` (15m post-close buffer)."""
+def completed_session_for(
+    mic: str | None, calendar: SessionCalendar, now: datetime, *, fallback_mic: str = "XNYS"
+) -> date:
+    """Return the latest completed venue session as of aware UTC `now` (15m post-close buffer).
+
+    Series without a venue (`mic=None`) use the previous session of `fallback_mic`.
+    """
     today = now.astimezone(UTC).date()
     if not mic:
-        return calendar.expected_session("XNYS", today)
+        return calendar.expected_session(fallback_mic, today)
     if calendar.is_session(mic, today):
         if now >= calendar.session_close_utc(mic, today) + timedelta(minutes=15):
             return today
@@ -51,16 +56,20 @@ def plan_tasks(
     store: ReadStore | None = None,
     calendar: SessionCalendar,
     now: datetime | None = None,
+    fallback_mic: str = "XNYS",
 ) -> list[FetchTask]:
-    """Build FetchTasks grouped by `source.granularity` over missing sessions `(expected - stored)`."""
+    """Build FetchTasks grouped by `source.granularity` over missing sessions `(expected - stored)`.
+
+    `fallback_mic` is the publication calendar for targets that carry no venue of their own.
+    """
     now_utc = now or datetime.now(UTC)
     missing_by_target: list[tuple[FetchTarget, list[date]]] = []
 
     for tgt in targets:
-        venue_end = min(end, completed_session_for(tgt.mic, calendar, now_utc))
+        venue_end = min(end, completed_session_for(tgt.mic, calendar, now_utc, fallback_mic=fallback_mic))
         if start > venue_end:
             continue
-        expected = calendar.sessions_in_range(tgt.mic or "XNYS", start, venue_end)
+        expected = calendar.sessions_in_range(tgt.mic or fallback_mic, start, venue_end)
         stored_dates: set[date] = set()
         effective_tgt = tgt
         if store is not None:
@@ -78,11 +87,11 @@ def plan_tasks(
                     b.trade_date
                     for b in store.raw_bars(tgt.instrument_id, start=start, end=venue_end, provider=source.name)
                 }
-            except Exception:
+            except InstrumentNotFoundError:
                 stored_dates = set()
             if not stored_dates:
-                point_prov = _point_provider_for(source.name, tgt)
-                for sid in _point_series_candidates(tgt):
+                point_prov = point_provider_for(source.name, tgt)
+                for sid in point_series_candidates(tgt):
                     for fld in POINT_FIELDS:
                         pts = store.points(sid, fld, start=start, end=venue_end, providers=[point_prov])
                         if pts:

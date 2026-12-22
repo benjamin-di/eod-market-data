@@ -55,6 +55,7 @@ def register(server: Any, service: QueryService, *, prefix: str = "eod_") -> lis
         adjustment: str = "split",
         limit: int = DEFAULT_LIMIT,
         cursor: str | None = None,
+        order: str = "asc",
     ) -> dict[str, Any]:
         return execute_safe(
             service.get_series,
@@ -65,6 +66,7 @@ def register(server: Any, service: QueryService, *, prefix: str = "eod_") -> lis
             adjustment=adjustment,
             limit=limit,
             cursor=cursor,
+            order=order,
         )
 
     def get_latest(instrument_id: str, providers: list[str] | None = None) -> dict[str, Any]:
@@ -81,6 +83,7 @@ def register(server: Any, service: QueryService, *, prefix: str = "eod_") -> lis
         providers: list[str] | None = None,
         limit: int = DEFAULT_LIMIT,
         cursor: str | None = None,
+        order: str = "asc",
     ) -> dict[str, Any]:
         return execute_safe(
             service.get_points,
@@ -91,6 +94,7 @@ def register(server: Any, service: QueryService, *, prefix: str = "eod_") -> lis
             providers=providers,
             limit=limit,
             cursor=cursor,
+            order=order,
         )
 
     def get_fx_rate(

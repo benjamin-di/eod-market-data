@@ -1,5 +1,42 @@
 # Changelog
 
+## [0.12.0] - 2026-12-22
+
+### Changed
+
+- Label yields as `unit: "decimal_fraction"` in `eod_get_yield_curve` (previously `yield_pct`; values are unchanged) and give built-in rate and index instruments the matching `price_unit`.
+- Resolve FX by newest observation, then provider policy, then directness, so `fx_rate` can now name a cross such as `ecb (via EUR)` where it returned an older direct pair.
+
+### Added
+
+- Add `eod-data status` and per-source freshness in `eod_status`, whose `status` becomes `degraded` when a source is overdue.
+- Add `eod_market_data.sync` (`run_sync`, `source_status`), used by both the CLI and the MCP server.
+- Backfill every source that serves history (yields, volatility indices, energy), not only FX; Bank of England history starts in 2016.
+- Add `unit` to point and curve responses, `order="desc"` to `eod_get_series` and `eod_get_points`, any currency pair in `eod_get_points`, and plain-English names that keep the tenor (`US 10Y`, `eur swap 10y`) in `eod_get`.
+- Return candidates, an unanswered venue, or a missing close from `eod_get` live lookups instead of `not_tracked`.
+- Add checks for FX divergence between providers and implausible daily yield moves.
+- Add `ProviderNoDataError` (a `ProviderSchemaError`) for providers that have not published yet.
+
+### Fixed
+
+- Return the newest available FX rate instead of a lagging provider's direct pair, and make `fx_rate` always equal the last `fx_series` point.
+- Keep every other source's data when one source fails in `eod-data sync`, and later days when one daily file is missing.
+- Stop counting unpublished data as a sync failure.
+- Follow each publisher's own calendar for series without a venue, so US holidays no longer leave permanent gaps.
+- Load US EIA spot prices again by identifying the client with a project URL.
+- Keep Bank of England and Japanese MoF curve days across a month boundary.
+- Add a regular and a special dividend on the same ex-date together instead of keeping only one, and reject conflicting same-day actions.
+- Finish name lookups within about 8 seconds when a venue hangs, and name the venue.
+- Honour `on` for every `eod_get` query, including instruments, curves, and names such as `usdjpy`.
+- Return the newest published day from live lookups of sources that list it first, such as US Treasury.
+- Report unreadable provider values as a format change, and never read a JSON boolean as a rate.
+- Place Bank of England spreadsheet values by cell reference, so a blank cell cannot shift a maturity.
+
+### Upgrade
+
+- Action required: none. The first server sync after the upgrade downloads up to 5 years of history once.
+- Rollback: compatible with 0.11.1. The new `source_health` table is additive and ignored by older releases.
+
 ## [0.11.1] - 2026-12-11
 
 ### Changed

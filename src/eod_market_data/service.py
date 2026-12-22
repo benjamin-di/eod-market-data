@@ -5,11 +5,14 @@ from __future__ import annotations
 import base64
 import json
 import math
+import re
 from collections.abc import Callable, Sequence
 from datetime import date
 from typing import Any
 
 from .models import (
+    POINT_FIELD_UNITS,
+    InstrumentNotFoundError,
     InvalidRangeError,
     MarketDataError,
     ValidationError,
@@ -17,6 +20,7 @@ from .models import (
 from .read import ReadStore
 
 MAX_POINTS = 1000
+_FX_PAIR_RE = re.compile(r"[A-Z]{3}/[A-Z]{3}")
 DEFAULT_LIMIT = 500
 
 
@@ -62,6 +66,17 @@ def _parse_opt_date(raw: date | str | None, name: str) -> date | None:
         except ValueError as exc:
             raise InvalidRangeError(f"{name} must be YYYY-MM-DD: {raw!r}") from exc
     raise InvalidRangeError(f"{name} must be a date or ISO date string")
+
+
+def _page(
+    items: Sequence[Any], *, limit: int, cursor: str | None, order: str = "asc"
+) -> tuple[Sequence[Any], str | None]:
+    """Slice an ascending sequence into one page, optionally newest first."""
+    if order not in {"asc", "desc"}:
+        raise ValidationError(f"order must be 'asc' or 'desc', got {order!r}")
+    offset = _decode_cursor(cursor)
+    rows = items if order == "asc" else items[::-1]
+    return rows[offset : offset + limit], _encode_cursor(offset + limit) if offset + limit < len(rows) else None
 
 
 class QueryService:
@@ -112,15 +127,14 @@ class QueryService:
         adjustment: str = "split",
         limit: int = DEFAULT_LIMIT,
         cursor: str | None = None,
+        order: str = "asc",
     ) -> dict[str, Any]:
         lim = _clamp_limit(limit, maximum=self.max_points)
-        offset = _decode_cursor(cursor)
         s = _parse_opt_date(start, "start")
         e = _parse_opt_date(end, "end")
         inst = self.store.get_instrument(instrument_id)
         bars = self.store.series(instrument_id, start=s, end=e, providers=providers, adjustment=adjustment)
-        page = bars[offset : offset + lim]
-        next_cursor = _encode_cursor(offset + lim) if offset + lim < len(bars) else None
+        page, next_cursor = _page(bars, limit=lim, cursor=cursor, order=order)
         return {
             "instrument_id": inst.instrument_id,
             "currency": inst.currency,
@@ -150,9 +164,10 @@ class QueryService:
         instrument_id: str,
         *,
         providers: Sequence[str] | None = None,
+        on: date | str | None = None,
     ) -> dict[str, Any]:
         inst = self.store.get_instrument(instrument_id)
-        bar = self.store.latest(instrument_id, providers=providers)
+        bar = self.store.latest(instrument_id, providers=providers, on=_parse_opt_date(on, "on"))
         return {
             "instrument_id": inst.instrument_id,
             "currency": inst.currency,
@@ -222,17 +237,22 @@ class QueryService:
         providers: Sequence[str] | None = None,
         limit: int = DEFAULT_LIMIT,
         cursor: str | None = None,
+        order: str = "asc",
     ) -> dict[str, Any]:
         lim = _clamp_limit(limit, maximum=self.max_points)
-        offset = _decode_cursor(cursor)
         s = _parse_opt_date(start, "start")
         e = _parse_opt_date(end, "end")
-        pts = self.store.points(series_id, field, start=s, end=e, providers=providers)
-        page = pts[offset : offset + lim]
-        next_cursor = _encode_cursor(offset + lim) if offset + lim < len(pts) else None
+        if field == "fx_rate" and _FX_PAIR_RE.fullmatch(series_id.strip().upper()):
+            # Any pair resolves the way get_fx_rate does, not only the pairs a provider publishes directly.
+            base, quote = series_id.strip().upper().split("/")
+            pts = self.store.fx_series(base, quote, s, e, providers)
+        else:
+            pts = self.store.points(series_id, field, start=s, end=e, providers=providers)
+        page, next_cursor = _page(pts, limit=lim, cursor=cursor, order=order)
         return {
             "series_id": series_id,
             "field": field,
+            "unit": POINT_FIELD_UNITS.get(field),
             "freshness": pts[-1].trade_date.isoformat() if pts else None,
             "total": len(pts),
             "points": [
@@ -324,10 +344,10 @@ class QueryService:
         max_staleness_days: int = 7,
         limit: int = DEFAULT_LIMIT,
         cursor: str | None = None,
+        order: str = "asc",
     ) -> dict[str, Any]:
         """Resolve a dated daily FX series (direct, inverse, or single-hop pivot) with pagination."""
         lim = _clamp_limit(limit, maximum=self.max_points)
-        offset = _decode_cursor(cursor)
         s = _parse_opt_date(start, "start")
         e = _parse_opt_date(end, "end")
         pts = self.store.fx_series(
@@ -338,8 +358,7 @@ class QueryService:
             providers=providers,
             max_staleness_days=max_staleness_days,
         )
-        page = pts[offset : offset + lim]
-        next_cursor = _encode_cursor(offset + lim) if offset + lim < len(pts) else None
+        page, next_cursor = _page(pts, limit=lim, cursor=cursor, order=order)
         return {
             "base_ccy": base_ccy.strip().upper(),
             "quote_ccy": quote_ccy.strip().upper(),
@@ -373,12 +392,68 @@ class QueryService:
             "curve_id": curve_id,
             "requested_date": d.isoformat(),
             "curve_date": cdate.isoformat() if cdate else None,
-            "unit": "yield_pct",
+            "unit": POINT_FIELD_UNITS["yield_pct"],
             "tenors": {k: _clean_num(v) for k, v in curve.items()},
         }
 
     def get_coverage(self, instrument_id: str, *, provider: str | None = None) -> dict[str, Any]:
         return self.store.coverage(instrument_id, provider=provider)
+
+    def _lookup_id(
+        self, item_id: str, as_of: date, until: date | None, providers: Sequence[str] | None
+    ) -> dict[str, Any] | None:
+        """Latest observation of one stored instrument or series: `ok`, `empty`, or None when the id is unknown."""
+        ids: dict[str, Any] = {}
+        series_id = item_id
+        try:
+            inst = self.store.get_instrument(item_id)
+        except InstrumentNotFoundError:
+            pass
+        else:
+            bar = self.get_latest(item_id, providers=providers, on=until)
+            if bar["bar"] is not None:
+                return {"status": "ok", "type": "bar", **bar}
+            ids = {"instrument_id": inst.instrument_id, "currency": inst.currency}
+            series_id = item_id.removeprefix("FX:")
+        point = self._latest_point(series_id, as_of, until, providers)
+        if point is not None:
+            return {"status": "ok", "type": "point", **ids, **point}
+        if ids or self.store.latest_observation([series_id]) is not None:
+            return {
+                "status": "empty",
+                **(ids or {"series_id": series_id}),
+                "message": "Tracked, but no observations match the requested date and providers",
+            }
+        return None
+
+    def _latest_point(
+        self, series_id: str, as_of: date, until: date | None, providers: Sequence[str] | None
+    ) -> dict[str, Any] | None:
+        """Newest stored point of `series_id` up to `until`; currency pairs use the FX resolver."""
+        from .models import POINT_FIELDS
+
+        if _FX_PAIR_RE.fullmatch(series_id.upper()):
+            base, quote = series_id.upper().split("/")
+            found = self.store.fx_rate(base, quote, as_of, providers=providers)
+            if found is not None:
+                rate, obs_date, prov = found
+                return self._point_payload(series_id, "fx_rate", obs_date, rate, prov)
+        for fld in sorted(POINT_FIELDS):
+            pts = self.store.points(series_id, fld, end=until, providers=providers)
+            if pts:
+                return self._point_payload(series_id, fld, pts[-1].trade_date, pts[-1].value, pts[-1].provider)
+        return None
+
+    @staticmethod
+    def _point_payload(series_id: str, fld: str, on: date, value: float, provider: str) -> dict[str, Any]:
+        return {
+            "series_id": series_id,
+            "field": fld,
+            "date": on.isoformat(),
+            "value": _clean_num(value),
+            "unit": POINT_FIELD_UNITS[fld],
+            "provider": provider,
+        }
 
     def search(self, query: str, *, kind: str | None = None, limit: int = 20) -> dict[str, Any]:
         """Search locally stored instruments, identifiers, and point series by name, ticker, ISIN, or alias."""
@@ -394,69 +469,37 @@ class QueryService:
         providers: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         """Unified read-only lookup across bars, points, FX pairs, and yield curves by ID, ticker, ISIN, or name."""
-        from .models import POINT_FIELDS, InstrumentNotFoundError
+        from .symbology import resolve_alias
 
         q = query.strip()
         if not q:
             raise ValidationError("query must be non-empty")
-        as_of = _parse_opt_date(on, "on") or date.today()
+        until = _parse_opt_date(on, "on")
+        as_of = until or date.today()
 
         # 1. Direct FX pair (e.g. "EUR/USD")
-        if "/" in q and len(q) == 7 and q[:3].isalpha() and q[4:].isalpha():
+        if _FX_PAIR_RE.fullmatch(q.upper()):
             fx = self.get_fx_rate(q[:3], q[4:], as_of, providers=providers)
             if fx["rate"] is not None:
                 return {"status": "ok", "type": "fx", **fx}
 
-        # 2. Direct instrument_id -> latest bar or point series
-        try:
-            inst = self.store.get_instrument(q)
-            bar = self.store.latest(q, providers=providers)
-            if bar is not None:
-                return {"status": "ok", "type": "bar", **self.get_latest(q, providers=providers)}
-            for fld in POINT_FIELDS:
-                sid = q[3:] if q.startswith("FX:") else q
-                pts = self.store.points(sid, fld, providers=providers)
-                if pts:
-                    latest_pt = pts[-1]
-                    return {
-                        "status": "ok",
-                        "type": "point",
-                        "instrument_id": inst.instrument_id,
-                        "series_id": sid,
-                        "field": fld,
-                        "currency": inst.currency,
-                        "date": latest_pt.trade_date.isoformat(),
-                        "value": _clean_num(latest_pt.value),
-                        "provider": latest_pt.provider,
-                    }
-            return {
-                "status": "empty",
-                "instrument_id": inst.instrument_id,
-                "message": "Tracked but no observations yet",
-            }
-        except InstrumentNotFoundError:
-            pass
+        # 2. Exact instrument or series id
+        hit = self._lookup_id(q, as_of, until, providers)
+        if hit is not None:
+            return hit
 
-        # 3. Direct point series_id (e.g. "UST_PAR:10Y", "SWAP_USD:5Y")
-        for fld in POINT_FIELDS:
-            pts = self.store.points(q, fld, providers=providers)
-            if pts:
-                latest_pt = pts[-1]
-                return {
-                    "status": "ok",
-                    "type": "point",
-                    "series_id": q,
-                    "field": fld,
-                    "date": latest_pt.trade_date.isoformat(),
-                    "value": _clean_num(latest_pt.value),
-                    "provider": latest_pt.provider,
-                }
-
-        # 4. Yield curve prefix (e.g. "UST_PAR", "SWAP_USD", "BOE_OIS", "JGB")
+        # 3. Yield curve prefix (e.g. "UST_PAR", "SWAP_USD", "BOE_OIS", "JGB")
         if ":" not in q and q.replace("_", "").isalnum():
             yc = self.get_yield_curve(q.upper(), as_of, providers=providers)
             if yc["tenors"]:
                 return {"status": "ok", "type": "yield_curve", **yc}
+
+        # 4. Plain-English macro names ("US 10Y", "eur swap 10y", "brent") that a stored series answers
+        alias_id = resolve_alias(q)
+        if alias_id is not None:
+            hit = self._lookup_id(alias_id, as_of, until, providers)
+            if hit is not None:
+                return hit
 
         # 5. Tokenized local search fallback
         matches = self.store.search(q, limit=10)
@@ -464,10 +507,12 @@ class QueryService:
             return {
                 "status": "not_tracked",
                 "query": q,
-                "hint": f'Not tracked locally yet. Run `eod-data get --db <db> "{q}"`.',
+                "hint": "No stored series or matching official listing. Try the exact ticker or ISIN.",
             }
         if len(matches) == 1:
-            return self.get(matches[0]["id"], on=as_of, providers=providers)
+            hit = self._lookup_id(matches[0]["id"], as_of, until, providers)
+            if hit is not None:
+                return hit
         return {"status": "ambiguous", "query": q, "candidates": matches}
 
 

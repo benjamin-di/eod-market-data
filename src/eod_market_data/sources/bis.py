@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import csv
 import io
-import math
 from datetime import date
 
-from ..models import Batch, Point, ProviderSchemaError, ValidationError
-from .base import FetchTask, http_get_bytes, sha256_bytes
+from ..models import Batch, Point, ProviderNoDataError, ProviderSchemaError, ProviderUnavailableError, ValidationError
+from .base import FetchTask, RowAudit, http_get_bytes, sha256_bytes
 
 BIS_FX_URL = (
     "https://stats.bis.org/api/v2/data/dataflow/BIS/WS_XRU/1.0/D...A?startPeriod={start}&endPeriod={end}&format=csv"
@@ -48,13 +47,17 @@ def parse_bis_fx_csv(
         raise ProviderSchemaError("BIS WS_XRU CSV missing required CURRENCY/TIME_PERIOD/OBS_VALUE columns")
     allowed = {c.strip().upper() for c in currencies} if currencies else None
     points: list[Point] = []
+    audit = RowAudit()
     seen: set[tuple[str, date]] = set()
+    seen_row = False
     for row in reader:
+        seen_row = True
         raw_ccy = (row.get("CURRENCY") or "").strip()
         ccy = raw_ccy.split(":", 1)[0].strip().upper()
         if len(ccy) != 3 or not ccy.isalpha() or ccy == "USD":
             continue
         if allowed is not None and ccy not in allowed:
+            audit.understood += 1
             continue
         raw_d = (row.get("TIME_PERIOD") or "").strip()
         if not raw_d:
@@ -63,18 +66,11 @@ def parse_bis_fx_csv(
             d = date.fromisoformat(raw_d[:10])
         except ValueError:
             continue
-        if start and d < start:
+        if (start and d < start) or (end and d > end):
+            audit.understood += 1
             continue
-        if end and d > end:
-            continue
-        raw_v = (row.get("OBS_VALUE") or "").strip()
-        if not raw_v:
-            continue
-        try:
-            val = float(raw_v)
-        except ValueError:
-            continue
-        if not math.isfinite(val) or val <= 0:
+        val = audit.number(row.get("OBS_VALUE"), positive=True)
+        if val is None:
             continue
         key = (ccy, d)
         if key in seen:
@@ -82,7 +78,7 @@ def parse_bis_fx_csv(
         seen.add(key)
         points.append(Point(series_id=f"USD/{ccy}", trade_date=d, provider="bis", field="fx_rate", value=val))
     if not points:
-        raise ProviderSchemaError("BIS WS_XRU CSV returned no observations in requested range")
+        raise audit.empty_error("BIS WS_XRU CSV returned no observations in requested range", nothing_sent=not seen_row)
     return Batch(source="bis", points=tuple(points), payload_sha256=payload_sha256)
 
 
@@ -110,7 +106,14 @@ class BisFxSource:
             if not is_bulk and ccys:
                 requested = ccys
         url = BIS_FX_URL.format(start=task.start_date.isoformat(), end=task.end_date.isoformat())
-        raw = self._get_bytes(url, headers={"Accept": "text/csv"}, timeout=30.0)
+        try:
+            raw = self._get_bytes(url, headers={"Accept": "text/csv"}, timeout=30.0)
+        except ProviderUnavailableError as exc:
+            if exc.status_code == 404:  # SDMX answers "no results found" with 404
+                raise ProviderNoDataError(
+                    f"BIS has not published {task.start_date.isoformat()}..{task.end_date.isoformat()} yet"
+                ) from None
+            raise
         return parse_bis_fx_csv(
             raw.decode("utf-8", "replace"),
             currencies=requested,
