@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.12.1] - 2026-12-22
+
+### Fixed
+
+- Keep syncing Bank of England curves in January, when the history archive can still end at last year while the current-month file already holds the new one.
+- Reject CME Term SOFR fixings whose `term` is blank or not text instead of storing them under a malformed series name.
+
+### Upgrade
+
+- Action required: none.
+- Rollback: compatible with 0.12.0; stored data is unchanged.
+
 ## [0.12.0] - 2026-12-22
 
 ### Changed

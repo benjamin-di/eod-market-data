@@ -1067,6 +1067,38 @@ def test_boe_archive_must_cover_every_requested_year() -> None:
         BoeYieldCurveSource(get_bytes=boe).fetch(_task("b", "5Y", date(2021, 3, 20), date(2026, 3, 20)))
 
 
+def test_boe_archive_need_not_cover_a_year_the_current_file_already_holds() -> None:
+    """In January the archive can still end at last year while the current-month file has the new one."""
+
+    def serial(d: date) -> int:
+        return (d - date(1899, 12, 30)).days
+
+    def boe(url: str, **_kw) -> bytes:
+        if "oisddata" not in url:
+            return _zip({"OIS daily data current month.xlsx": _boe_workbook([(serial(date(2027, 1, 4)), 4.0)])})
+        return _zip({"OIS daily data_2025 to 2026.xlsx": _boe_workbook([(serial(date(2026, 12, 31)), 3.9)])})
+
+    batch = BoeYieldCurveSource(get_bytes=boe).fetch(_task("b", "5Y", date(2026, 12, 30), date(2027, 1, 5)))
+    assert {(p.trade_date, round(p.value, 4)) for p in batch.points} == {
+        (date(2026, 12, 31), 0.039),
+        (date(2027, 1, 4), 0.04),
+    }
+
+
+@pytest.mark.parametrize("term", ["  ", 3, None])
+def test_cme_fixing_without_a_usable_term_is_rejected(term: object) -> None:
+    def strip(*fixings: dict) -> dict:
+        return {"resultsStrip": [{"date": "2026-03-20", "rates": {"sofrRatesFixing": list(fixings)}}]}
+
+    bad = {"term": term, "price": "4.3"}
+    with pytest.raises(ProviderSchemaError) as exc_info:
+        parse_cme_term_sofr(strip(bad))
+    assert not isinstance(exc_info.value, ProviderNoDataError)
+    assert [p.series_id for p in parse_cme_term_sofr(strip(bad, {"term": " 3m ", "price": "4.3"})).points] == [
+        "CME_SOFR:3M"
+    ]
+
+
 @pytest.mark.parametrize(
     "row",
     [

@@ -180,13 +180,13 @@ def parse_cme_term_sofr(
             audit.rejected += 1
             fixings = []
         for fix in fixings:
-            if not isinstance(fix, dict) or not fix.get("term") or "price" not in fix:
+            term = fix.get("term") if isinstance(fix, dict) else None
+            if not isinstance(term, str) or not term.strip() or "price" not in fix:
                 audit.rejected += 1
                 continue
             val = audit.number(fix["price"])
             if val is not None:
-                term = str(fix["term"]).strip().upper()
-                points.append(Point(f"CME_SOFR:{term}", d, "cme_sofr", "yield_pct", val / 100.0))
+                points.append(Point(f"CME_SOFR:{term.strip().upper()}", d, "cme_sofr", "yield_pct", val / 100.0))
         for json_key, tenor in (("average30day", "AVG30D"), ("average90day", "AVG90D"), ("average180day", "AVG180D")):
             if json_key not in row:
                 continue
@@ -427,12 +427,12 @@ class BoeYieldCurveSource:
     def fetch(self, task: FetchTask) -> Batch:
         raw = self._get_bytes(BOE_YIELD_CURVE_ZIP_URL, headers={"User-Agent": "Mozilla/5.0"}, timeout=30.0)
         fname = BOE_CURVE_FILES[self.mode][0]
-        # The "latest" workbook starts with this month; anything older is only in the archive.
-        first = min((p.trade_date for p in self._workbook_points(raw, fname)), default=date.max)
+        # The "latest" workbook holds its whole month, so the archive only has to reach the month before.
+        month = min((p.trade_date for p in self._workbook_points(raw, fname)), default=date.max).replace(day=1)
         wanted = self._workbook_points(raw, fname, task.start_date, task.end_date)
-        if task.start_date < first:
-            older = self._archive_points(task.start_date, task.end_date)
-            wanted = (*(p for p in older if p.trade_date < first), *wanted)
+        if task.start_date < month:
+            older = self._archive_points(task.start_date, min(task.end_date, month - timedelta(days=1)))
+            wanted = (*older, *wanted)
         if not wanted:
             raise ProviderNoDataError(
                 f"BoE has not published {task.start_date.isoformat()}..{task.end_date.isoformat()} yet"
