@@ -165,14 +165,20 @@ class QueryService:
         *,
         providers: Sequence[str] | None = None,
         on: date | str | None = None,
+        adjustment: str = "split",
     ) -> dict[str, Any]:
         inst = self.store.get_instrument(instrument_id)
-        bar = self.store.latest(instrument_id, providers=providers, on=_parse_opt_date(on, "on"))
+        bar = self.store.latest(
+            instrument_id,
+            providers=providers,
+            on=_parse_opt_date(on, "on"),
+            adjustment=adjustment,
+        )
         return {
             "instrument_id": inst.instrument_id,
             "currency": inst.currency,
             "price_unit": inst.price_unit,
-            "adjustment": "split",
+            "adjustment": adjustment,
             "freshness": bar.trade_date.isoformat() if bar else None,
             "bar": (
                 {
@@ -196,18 +202,20 @@ class QueryService:
         instrument_ids: Sequence[str],
         *,
         providers: Sequence[str] | None = None,
+        adjustment: str = "split",
     ) -> dict[str, Any]:
         """Fetch latest resolved EOD bars for up to `max_points` instruments in one query."""
         ids = [str(i).strip() for i in instrument_ids if str(i).strip()]
         if len(ids) > self.max_points:
             raise ValidationError(f"Too many instrument_ids ({len(ids)} > {self.max_points})")
-        found, missing = self.store.latest_batch(ids, providers=providers)
+        found, missing = self.store.latest_batch(ids, providers=providers, adjustment=adjustment)
         items: dict[str, dict[str, Any]] = {}
         for iid, (inst, bar) in found.items():
             items[iid] = {
                 "instrument_id": inst.instrument_id,
                 "currency": inst.currency,
                 "price_unit": inst.price_unit,
+                "adjustment": adjustment,
                 "freshness": bar.trade_date.isoformat() if bar else None,
                 "bar": (
                     {

@@ -12,6 +12,8 @@ import exchange_calendars as _xcals
 import pandas as _pd
 from pandas.tseries.holiday import EasterMonday, GoodFriday
 
+from .calendars import _register_athens
+
 _CALS: dict[str, _xcals.ExchangeCalendar] = {}
 
 
@@ -19,51 +21,6 @@ def _cal(code: str) -> _xcals.ExchangeCalendar:
     if code not in _CALS:
         _CALS[code] = _xcals.get_calendar(code)
     return _CALS[code]
-
-
-def _register_athens() -> None:
-    """Register Euronext Athens (XATH) when exchange_calendars does not ship it."""
-    from exchange_calendars import common_holidays as _ch
-    from exchange_calendars.exchange_calendar import ExchangeCalendar as _EC
-    from exchange_calendars.exchange_calendar import HolidayCalendar as _HC
-    from pandas.tseries.holiday import EasterMonday as _EM
-    from pandas.tseries.holiday import GoodFriday as _GF
-    from pandas.tseries.holiday import Holiday as _H
-
-    if "XATH" in _xcals.get_calendar_names():
-        return
-    rules = [
-        _ch.new_years_day(),
-        _H("Epiphany", month=1, day=6),
-        _ch.orthodox_ash_monday(),
-        _H("Greek Independence Day", month=3, day=25),
-        _H("Catholic Good Friday (Euronext)", month=1, day=1, offset=_GF.offset, start_date="2026-01-01"),
-        _H("Catholic Easter Monday (Euronext)", month=1, day=1, offset=_EM.offset, start_date="2026-01-01"),
-        _ch.orthodox_good_friday(),
-        _ch.orthodox_easter_monday(),
-        _ch.european_labour_day(),
-        _ch.orthodox_whit_monday(),
-        _H("Assumption", month=8, day=15),
-        _H("Ochi Day", month=10, day=28),
-        _ch.christmas_eve(),
-        _ch.christmas(),
-        _ch.boxing_day(),
-        _ch.new_years_eve(start_date="2027-01-01"),
-    ]
-
-    class XATHExchangeCalendar(_EC):
-        """Euronext Athens: 10:00-17:20 Europe/Athens (https://athens.euronext.com)."""
-
-        name = "XATH"
-        tz = ZoneInfo("Europe/Athens")
-        open_times = ((None, time(10)),)
-        close_times = ((None, time(17, 20)),)
-
-        @property
-        def regular_holidays(self):
-            return _HC(rules)
-
-    _xcals.register_calendar_type("XATH", XATHExchangeCalendar)
 
 
 _register_athens()

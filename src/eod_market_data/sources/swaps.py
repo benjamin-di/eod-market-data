@@ -8,12 +8,12 @@ import json
 import math
 import re
 import statistics
-import xml.etree.ElementTree as ET
 import zipfile
 import zlib
 from datetime import date, timedelta
 
 from ..models import Batch, Point, ProviderNoDataError, ProviderSchemaError, ValidationError
+from ._xlsx import read_xlsx_sheet_rows
 from .base import FetchTask, RowAudit, http_get_bytes, no_rows_error, sha256_bytes, unzip_single_text
 
 DTCC_SDR_URL = (
@@ -27,7 +27,6 @@ BOE_YIELD_CURVE_ZIP_URL = (
 BOE_ARCHIVE_URL = "https://www.bankofengland.co.uk/-/media/boe/files/statistics/yield-curves/{name}.zip"
 _BOE_ARCHIVE_YEARS_RE = re.compile(r"_(\d{4}) to (\d{4}|present)\.xlsx$")
 _BOE_ARCHIVE_FIRST_YEAR = 2016  # earlier OIS workbooks use a different sheet layout
-_CELL_COLUMN_RE = re.compile(r"[A-Z]{1,3}")
 _BOE_MAX_XLSX_BYTES = 32 * 1024 * 1024
 
 SWAP_TENOR_YEARS: dict[int, str] = {
@@ -49,7 +48,6 @@ BOE_CURVE_FILES: dict[str, tuple[str, str, str, str]] = {
     "real": ("GLC Real daily data current month.xlsx", "4. spot curve", "BOE_GILT_REAL", "glcrealddata"),
 }
 
-_XLSX_NS = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
 _EXCEL_EPOCH = date(1899, 12, 30)
 
 
@@ -247,84 +245,6 @@ def _unzip_member(raw_zip: bytes, name: str) -> bytes:
     return data
 
 
-def _parse_safe_xml(data: bytes) -> ET.Element:
-    """Parse bounded XML while rejecting DOCTYPE/ENTITY declarations (XXE/billion-laughs guard)."""
-    head = data[:4096].upper()
-    if b"<!DOCTYPE" in head or b"<!ENTITY" in head:
-        raise ProviderSchemaError("Rejected XML containing DOCTYPE or ENTITY declaration")
-    try:
-        return ET.fromstring(data)  # noqa: S314
-    except ET.ParseError as exc:
-        raise ProviderSchemaError(f"Malformed XLSX XML: {exc}") from exc
-
-
-def _read_xlsx_sheet_rows(
-    xlsx_bytes: bytes,
-    sheet_name: str,
-    *,
-    max_xml_bytes: int = 16 * 1024 * 1024,
-) -> list[list[str]]:
-    """Minimal stdlib-only XLSX worksheet reader (bounded XML decompression, zero third-party deps)."""
-    try:
-        zf = zipfile.ZipFile(io.BytesIO(xlsx_bytes))
-    except zipfile.BadZipFile as exc:
-        raise ProviderSchemaError(f"Invalid XLSX archive: {exc}") from exc
-    with zf:
-
-        def _read_member(name: str) -> bytes:
-            info = zf.getinfo(name)
-            if info.file_size > max_xml_bytes:
-                raise ProviderSchemaError(f"XLSX member {name!r} exceeds {max_xml_bytes} bytes")
-            try:
-                with zf.open(info) as h:
-                    data = h.read(max_xml_bytes + 1)
-            except (zipfile.BadZipFile, zlib.error, EOFError, RuntimeError) as exc:
-                raise ProviderSchemaError(f"Corrupt XLSX member {name!r}: {exc}") from exc
-            if len(data) > max_xml_bytes:
-                raise ProviderSchemaError(f"XLSX member {name!r} uncompressed payload exceeds cap")
-            return data
-
-        wb = _parse_safe_xml(_read_member("xl/workbook.xml"))
-        sheets = wb.findall(".//m:sheet", _XLSX_NS)
-        sheet_idx: int | None = None
-        for idx, sh in enumerate(sheets, 1):
-            if (sh.attrib.get("name") or "").strip().lower() == sheet_name.strip().lower():
-                sheet_idx = idx
-                break
-        if sheet_idx is None:
-            raise ProviderSchemaError(f"XLSX missing sheet {sheet_name!r}")
-
-        shared: list[str] = []
-        if "xl/sharedStrings.xml" in zf.namelist():
-            sst = _parse_safe_xml(_read_member("xl/sharedStrings.xml"))
-            shared = [
-                "".join(t.text or "" for t in si.findall(".//m:t", _XLSX_NS)) for si in sst.findall(".//m:si", _XLSX_NS)
-            ]
-
-        sh_xml = _parse_safe_xml(_read_member(f"xl/worksheets/sheet{sheet_idx}.xml"))
-        rows: list[list[str]] = []
-        for row_el in sh_xml.findall(".//m:row", _XLSX_NS):
-            cells: list[str] = []
-            for c_el in row_el.findall("m:c", _XLSX_NS):
-                # Blank cells may be left out, so the reference ("C7") decides the column, not the order.
-                ref = _CELL_COLUMN_RE.match(c_el.attrib.get("r", ""))
-                if ref is not None:
-                    column = 0
-                    for letter in ref.group():
-                        column = column * 26 + ord(letter) - 64
-                    cells.extend([""] * (column - 1 - len(cells)))
-                v_el = c_el.find("m:v", _XLSX_NS)
-                if v_el is None or v_el.text is None:
-                    cells.append("")
-                elif c_el.attrib.get("t") == "s":
-                    cells.append(shared[int(v_el.text)])
-                else:
-                    cells.append(v_el.text)
-            if any(cells):
-                rows.append(cells)
-        return rows
-
-
 def parse_boe_curve_xlsx(
     xlsx_bytes: bytes,
     *,
@@ -335,7 +255,7 @@ def parse_boe_curve_xlsx(
     payload_sha256: str = "",
 ) -> Batch:
     """Parse Bank of England OIS/Gilt daily XLSX spot curve into `eod_points` (`yield_pct`, decimal)."""
-    rows = _read_xlsx_sheet_rows(xlsx_bytes, sheet_name)
+    rows = read_xlsx_sheet_rows(xlsx_bytes, sheet_name)
     tenors: list[str] = []
     data_start = 0
     for idx, row in enumerate(rows):

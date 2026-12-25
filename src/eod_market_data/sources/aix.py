@@ -9,7 +9,7 @@ import urllib.parse
 from datetime import date
 
 from ..models import Bar, Batch, ProviderSchemaError, ValidationError
-from .base import FetchTask, http_get_bytes, sha256_bytes
+from .base import FetchTask, RowAudit, http_get_bytes, sha256_bytes
 
 AIX_BASE = "https://data-feed.aix.kz/api"
 _SAFE_CODE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,20}$")
@@ -37,27 +37,43 @@ def parse_aix_historical(
     if not isinstance(payload, list):
         raise ProviderSchemaError("AIX historical payload must be a JSON list")
 
-    dedup: dict[date, dict] = {}
+    dedup: dict[date, tuple[float, dict]] = {}
+    audit = RowAudit()
     for row in payload:
         if not isinstance(row, dict):
+            audit.rejected += 1
             continue
         raw_date = row.get("date")
         if not isinstance(raw_date, str) or len(raw_date) < 10:
+            audit.rejected += 1
             continue
         try:
             d = date.fromisoformat(raw_date[:10])
         except ValueError:
+            audit.rejected += 1
             continue
         if not (start <= d <= end):
+            audit.understood += 1
             continue
-        close = _opt_float(row.get("closingPrice", row.get("close")))
-        if close is None or close <= 0:
+        if "closingPrice" not in row and "close" not in row:
+            audit.rejected += 1
             continue
-        dedup[d] = row
+        raw_close = row.get("closingPrice")
+        if raw_close is None:
+            raw_close = row.get("close")
+        close = audit.number(raw_close, positive=True)
+        if close is None:
+            continue
+        dedup[d] = (close, row)
+
+    if not dedup:
+        raise audit.empty_error(
+            f"AIX historical returned no observations for {instrument_id} in {start}..{end}",
+            nothing_sent=len(payload) == 0,
+        )
 
     bars: list[Bar] = []
-    for d, row in sorted(dedup.items()):
-        close = float(row.get("closingPrice", row.get("close")))
+    for d, (close, row) in sorted(dedup.items()):
         open_v = _opt_float(row.get("open"))
         high_v = _opt_float(row.get("high"))
         low_v = _opt_float(row.get("low"))
@@ -72,7 +88,7 @@ def parse_aix_historical(
                 high=high_v if (high_v is not None and high_v > 0) else None,
                 low=low_v if (low_v is not None and low_v > 0) else None,
                 close=close,
-                volume=vol_v if (vol_v is not None and vol_v >= 0) else 0.0,
+                volume=vol_v if (vol_v is not None and vol_v >= 0) else None,
                 is_final=True,
             )
         )

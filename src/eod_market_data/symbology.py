@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 import json
 import logging
 import re
@@ -609,17 +610,20 @@ def _search_euronext(query: str, *, get_bytes=http_get_bytes) -> list[Candidate]
     return out
 
 
+_NASDAQ_HEADERS: dict[str, str] = {
+    "User-Agent": "Mozilla/5.0",
+    "Accept": "application/json",
+    "Origin": "https://www.nasdaq.com",
+    "Referer": "https://www.nasdaq.com/",
+}
+
+
 def _search_nasdaq(query: str, *, get_bytes=http_get_bytes) -> list[Candidate]:
     url = f"https://api.nasdaq.com/api/autocomplete/slookup/10?search={urllib.parse.quote(query)}"
     try:
         raw = get_bytes(
             url,
-            headers={
-                "User-Agent": "Mozilla/5.0",
-                "Accept": "application/json",
-                "Origin": "https://www.nasdaq.com",
-                "Referer": "https://www.nasdaq.com/",
-            },
+            headers=_NASDAQ_HEADERS,
             timeout=10.0,
         )
         rows = json.loads(raw.decode("utf-8")).get("data") or []
@@ -656,8 +660,10 @@ def _search_nasdaq(query: str, *, get_bytes=http_get_bytes) -> list[Candidate]:
         for assetclass, kind in (("stocks", "equity"), ("etf", "etf")):
             info_url = f"https://api.nasdaq.com/api/quote/{urllib.parse.quote(sym)}/info?assetclass={assetclass}"
             try:
-                raw_info = get_bytes(info_url, timeout=10.0)
+                raw_info = get_bytes(info_url, headers=_NASDAQ_HEADERS, timeout=10.0)
                 info = (json.loads(raw_info.decode("utf-8")) or {}).get("data") or {}
+            except _NO_ANSWER:
+                raise
             except Exception:
                 info = {}
             if isinstance(info, dict) and str(info.get("symbol") or "").upper() == sym:
@@ -790,6 +796,10 @@ def _resolve_openfigi_isin(
     return out
 
 
+_RESOLVE_EXECUTOR = ThreadPoolExecutor(max_workers=3, thread_name_prefix="eod-symbology")
+atexit.register(_RESOLVE_EXECUTOR.shutdown, wait=False, cancel_futures=True)
+
+
 def _submit(pool: ThreadPoolExecutor, fn: Any, *args: Any, **kwargs: Any) -> Future[Any]:
     """Submit with the caller's context, so an active `http_budget` also limits the worker threads."""
     return pool.submit(copy_context().run, fn, *args, **kwargs)
@@ -826,13 +836,12 @@ def resolve(
 
     # 2. Remote official-venue discovery
     upper = q.upper()
-    pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="eod-resolve")
+    asked: dict[str, Future[Any]] = {}
     try:
-        asked: dict[str, Future[Any]] = {}
         if _ISIN_RE.fullmatch(upper):
-            asked["euronext"] = _submit(pool, _search_euronext, upper, get_bytes=get_bytes)
+            asked["euronext"] = _submit(_RESOLVE_EXECUTOR, _search_euronext, upper, get_bytes=get_bytes)
             asked["openfigi"] = _submit(
-                pool,
+                _RESOLVE_EXECUTOR,
                 _resolve_openfigi_isin,
                 upper,
                 post_json=post_json,
@@ -840,10 +849,10 @@ def resolve(
                 unreachable=unreachable,
             )
         else:
-            asked["nasdaq"] = _submit(pool, _search_nasdaq, q, get_bytes=get_bytes)
-            asked["euronext"] = _submit(pool, _search_euronext, q, get_bytes=get_bytes)
+            asked["nasdaq"] = _submit(_RESOLVE_EXECUTOR, _search_nasdaq, q, get_bytes=get_bytes)
+            asked["euronext"] = _submit(_RESOLVE_EXECUTOR, _search_euronext, q, get_bytes=get_bytes)
             if q.isalnum() and len(q) <= 6:
-                asked["lse"] = _submit(pool, _enrich_lse_tidm, q, get_bytes=get_bytes)
+                asked["lse"] = _submit(_RESOLVE_EXECUTOR, _enrich_lse_tidm, q, get_bytes=get_bytes)
         wait(asked.values(), timeout=deadline)
         for venue, future in asked.items():
             try:
@@ -858,7 +867,8 @@ def resolve(
             elif found:
                 candidates.extend(found)
     finally:
-        pool.shutdown(wait=False, cancel_futures=True)
+        for future in asked.values():
+            future.cancel()
 
     # Deduplicate by (isin or ticker, mic, currency), preferring fetchable official sources first
     dedup: dict[tuple[str, str | None, str], Candidate] = {}

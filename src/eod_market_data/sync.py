@@ -24,7 +24,13 @@ from .models import (
 )
 from .read import ReadStore
 from .sources.base import FetchTarget, PullSource
-from .sources.planner import completed_session_for, plan_tasks, point_provider_for, point_series_candidates
+from .sources.planner import (
+    bar_provider_for,
+    completed_session_for,
+    plan_tasks,
+    point_provider_for,
+    point_series_candidates,
+)
 from .sources.registry import builtin_source, source_info
 
 log = logging.getLogger(__name__)
@@ -149,7 +155,6 @@ def run_sync(
                 tasks = tasks[::-1]  # today matters most, and an old broken file must not use up the attempts
             rep.tasks = len(tasks)
             failures_in_a_row = 0
-            stored_batches = 0
             for idx, task in enumerate(tasks):
                 if should_stop():
                     rep.skipped_tasks = len(tasks) - idx
@@ -172,10 +177,14 @@ def run_sync(
                         break
                     continue
                 failures_in_a_row = 0
-                stored_batches += 1
                 rep.bars_upserted += res.bars_upserted
                 rep.points_upserted += res.points_upserted
-            if backfill_start is not None and stored_batches and rep.ok and not rep.skipped_tasks:
+            if (
+                backfill_start is not None
+                and (rep.bars_upserted + rep.points_upserted) > 0
+                and rep.ok
+                and not rep.skipped_tasks
+            ):
                 rep.backfilled_from = backfill_start
         except Exception as exc:
             log.warning("sync %s failed: %s", name, exc)
@@ -225,7 +234,9 @@ def source_status(
         info = source_info(name)
         source = source_factory(name, calendar)
         row = health.get(name) or {}
-        provider_ids = [(tgt, point_provider_for(source.name, tgt)) for tgt in targets_by_source[name]]
+        provider_ids = [
+            (tgt, bar_provider_for(point_provider_for(source.name, tgt))) for tgt in targets_by_source[name]
+        ]
         judged: list[tuple[int, int, str, date | None]] = []
         for tgt, provider in provider_ids:
             latest = store.latest_observation(point_series_candidates(tgt), provider=provider)

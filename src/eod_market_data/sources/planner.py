@@ -23,6 +23,12 @@ def point_series_candidates(tgt: FetchTarget) -> tuple[str, ...]:
     return tuple(dict.fromkeys(candidates))
 
 
+def bar_provider_for(source_name: str) -> str:
+    if source_name == "twelvedata_equity":
+        return "twelvedata"
+    return source_name
+
+
 def point_provider_for(source_name: str, tgt: FetchTarget) -> str:
     if source_name == "boc_yields":
         return "boc"
@@ -73,8 +79,9 @@ def plan_tasks(
         stored_dates: set[date] = set()
         effective_tgt = tgt
         if store is not None:
+            bar_prov = bar_provider_for(source.name)
             try:
-                cov = store.coverage(tgt.instrument_id, provider=source.name)
+                cov = store.coverage(tgt.instrument_id, provider=bar_prov)
                 if cov["min_date"] and "history_start" not in tgt.config:
                     effective_tgt = FetchTarget(
                         instrument_id=tgt.instrument_id,
@@ -85,7 +92,7 @@ def plan_tasks(
                     )
                 stored_dates = {
                     b.trade_date
-                    for b in store.raw_bars(tgt.instrument_id, start=start, end=venue_end, provider=source.name)
+                    for b in store.raw_bars(tgt.instrument_id, start=start, end=venue_end, provider=bar_prov)
                 }
             except InstrumentNotFoundError:
                 stored_dates = set()

@@ -22,7 +22,7 @@ from ..models import (
     ProviderUnavailableError,
     ValidationError,
 )
-from .base import FetchTask, http_get_bytes, sha256_bytes
+from .base import _HTTP_BUDGET, FetchTask, RowAudit, http_get_bytes, sha256_bytes
 
 BF_API_BASE = "https://api.live.deutsche-boerse.com/v1/data"
 BF_HOME = "https://live.deutsche-boerse.com/"
@@ -71,22 +71,27 @@ def parse_boerse_frankfurt_snapshot(
     if price_unit not in {"currency", "pct_of_par"}:
         raise ValidationError(f"Unsupported Börse Frankfurt price_unit: {price_unit!r}")
 
-    dedup: dict[date, dict[str, Any]] = {}
+    audit = RowAudit()
+    dedup: dict[date, tuple[float, dict[str, Any]]] = {}
     for row in rows_in:
         if not isinstance(row, dict):
+            audit.rejected += 1
             continue
         d = _parse_iso_date(row.get("date"))
-        if d is None or not (start <= d <= end):
+        if d is None:
+            audit.rejected += 1
             continue
-        close = _finite_float(row.get("close"))
-        if close is None or close <= 0:
+        if not (start <= d <= end):
+            audit.understood += 1
             continue
-        dedup[d] = row
+        close = audit.number(row.get("close"), positive=True)
+        if close is None:
+            continue
+        dedup[d] = (close, row)
 
     bars: list[Bar] = []
     points: list[Point] = []
-    for d, row in sorted(dedup.items()):
-        close = float(row["close"])
+    for d, (close, row) in sorted(dedup.items()):
         if price_unit == "pct_of_par":
             points.append(
                 Point(
@@ -104,10 +109,16 @@ def parse_boerse_frankfurt_snapshot(
         vol_v = _finite_float(row.get("turnoverPieces"))
         if vol_v is None:
             vol_v = _finite_float(row.get("quantity"))
-        open_p = open_v if (open_v is not None and open_v > 0) else close
-        high_p = max(high_v if (high_v is not None and high_v > 0) else close, open_p, close)
-        low_p = min(low_v if (low_v is not None and low_v > 0) else close, open_p, close)
-        volume = vol_v if (vol_v is not None and vol_v >= 0) else 0.0
+        open_p = open_v if (open_v is not None and open_v > 0) else None
+        high_p = high_v if (high_v is not None and high_v > 0) else None
+        low_p = low_v if (low_v is not None and low_v > 0) else None
+        if high_p is not None:
+            high_p = max(high_p, close) if open_p is None else max(high_p, open_p, close)
+        if low_p is not None:
+            low_p = min(low_p, close) if open_p is None else min(low_p, open_p, close)
+        if high_p is not None and low_p is not None and low_p > high_p:
+            low_p, high_p = high_p, low_p
+        volume = vol_v if (vol_v is not None and vol_v >= 0) else None
         bars.append(
             Bar(
                 instrument_id=instrument_id,
@@ -121,6 +132,12 @@ def parse_boerse_frankfurt_snapshot(
                 volume=volume,
                 is_final=True,
             )
+        )
+
+    if not bars and not points:
+        raise audit.empty_error(
+            f"Börse Frankfurt returned no observations for {instrument_id} in {start}..{end}",
+            nothing_sent=len(rows_in) == 0,
         )
 
     return Batch(
@@ -271,9 +288,16 @@ class BoerseFrankfurtSource:
             series["marketstateId"] = f"DELAYED[{query}]"
             series["quality"] = "DELAYED"
 
+        budget = _HTTP_BUDGET.get()
+        open_timeout = min(20.0, budget[0]) if budget is not None else 20.0
+        close_timeout = min(5.0, budget[0]) if budget is not None else 5.0
+        ws_deadline = min(self.ws_deadline_seconds, budget[0]) if budget is not None else self.ws_deadline_seconds
+
         connect = self._get_ws_connect()
-        with connect(BF_WS_URL, origin=BF_HOME.rstrip("/"), open_timeout=20, close_timeout=5) as ws:
-            deadline = time.monotonic() + self.ws_deadline_seconds
+        with connect(
+            BF_WS_URL, origin=BF_HOME.rstrip("/"), open_timeout=open_timeout, close_timeout=close_timeout
+        ) as ws:
+            deadline = time.monotonic() + ws_deadline
 
             def _recv(request_id: str) -> dict[str, Any]:
                 while True:

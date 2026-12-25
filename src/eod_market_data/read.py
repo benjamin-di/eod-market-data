@@ -313,6 +313,9 @@ class ReadStore:
         order: Sequence[str],
         allowed: set[str] | None,
         on: date | None = None,
+        *,
+        providers: Sequence[str] | None = None,
+        adjustment: str = "split",
     ) -> ResolvedBar | None:
         prov_json = json.dumps(sorted(allowed)) if allowed is not None else None
         on_iso = on.isoformat() if on is not None else None
@@ -333,6 +336,7 @@ class ReadStore:
         ).fetchall()
         if not rows:
             return None
+        raw_mode = "as_traded" if adjustment == "as_traded" else "latest"
         by_prov = {
             r["provider"]: ResolvedBar(
                 instrument_id=r["instrument_id"],
@@ -347,29 +351,43 @@ class ReadStore:
                 close=r["close"],
                 volume=r["volume"],
                 is_final=bool(r["is_final"]),
-                adjustment_mode="latest",
+                adjustment_mode=raw_mode,
             )
             for r in rows
         }
-        return self._pick_by_preference(by_prov, order)
+        bar = self._pick_by_preference(by_prov, order)
+        if adjustment != "as_traded":
+            inst_actions = self._resolve_actions(inst.instrument_id, providers=providers, _conn=conn)
+            return adjust_bars([bar], inst_actions, adjustment=adjustment)[0]
+        return bar
 
     def latest(
-        self, instrument_id: str, *, providers: Sequence[str] | None = None, on: date | None = None
+        self,
+        instrument_id: str,
+        *,
+        providers: Sequence[str] | None = None,
+        on: date | None = None,
+        adjustment: str = "split",
     ) -> ResolvedBar | None:
-        """Return the latest EOD bar (on or before `on`) without stitching historical adjustment bases."""
+        """Return the latest EOD bar (on or before `on`), applying `adjustment` without stitching bases."""
+        if adjustment not in {"as_traded", "split", "total_return"}:
+            raise ValidationError(f"Unsupported adjustment mode: {adjustment!r}")
         with closing(self._connect()) as conn:
             inst = self.get_instrument(instrument_id, _conn=conn)
             order = list(providers) if providers is not None else self.source_policy("bars", _conn=conn)
             allowed = set(order) if providers is not None else None
-            return self._latest_on_conn(conn, inst, order, allowed, on)
+            return self._latest_on_conn(conn, inst, order, allowed, on, providers=providers, adjustment=adjustment)
 
     def latest_batch(
         self,
         instrument_ids: Sequence[str],
         *,
         providers: Sequence[str] | None = None,
+        adjustment: str = "split",
     ) -> tuple[dict[str, tuple[Instrument, ResolvedBar | None]], list[str]]:
         """Fetch latest EOD bars for multiple instruments over a single SQLite connection."""
+        if adjustment not in {"as_traded", "split", "total_return"}:
+            raise ValidationError(f"Unsupported adjustment mode: {adjustment!r}")
         unique_ids = list(dict.fromkeys(instrument_ids))
         if not unique_ids:
             return ({}, [])
@@ -399,7 +417,10 @@ class ReadStore:
                 if inst is None:
                     missing.append(iid)
                 else:
-                    found[iid] = (inst, self._latest_on_conn(conn, inst, order, allowed))
+                    found[iid] = (
+                        inst,
+                        self._latest_on_conn(conn, inst, order, allowed, providers=providers, adjustment=adjustment),
+                    )
         return (found, missing)
 
     def points(
@@ -712,85 +733,159 @@ class ReadStore:
         from .symbology import SERIES_PREFIX_DESCRIPTIONS
 
         tokens = [t for t in re.split(r"[\s]+", query.strip().lower()) if t]
-        if not tokens:
+        if not tokens or limit <= 0:
             return []
 
         results: list[dict[str, Any]] = []
         seen_ids: set[str] = set()
         with closing(self._connect()) as conn:
-            # 1. Search instruments + identifiers
+            # 1. Search instruments + identifiers without joining eod_bars (no Cartesian blowup)
+            ascii_tokens = [tok for tok in tokens if tok.isascii()]
+            non_ascii_tokens = [tok for tok in tokens if not tok.isascii()]
+            token_specs = [
+                {
+                    "pat": f"%{_escape_like(tok)}%",
+                    "prefixes": [
+                        f"{_escape_like(pfx)}%"
+                        for pfx, desc in SERIES_PREFIX_DESCRIPTIONS.items()
+                        if tok in desc.lower()
+                    ],
+                }
+                for tok in ascii_tokens
+            ]
             inst_rows = conn.execute(
                 """
-                SELECT i.instrument_id, i.kind, i.price_unit, i.currency, i.mic, i.name,
-                       GROUP_CONCAT(id.scheme || ':' || id.value, ' ') AS idents,
-                       MIN(b.trade_date) AS min_d, MAX(b.trade_date) AS max_d
-                FROM instruments i
-                LEFT JOIN identifiers id ON id.instrument_id = i.instrument_id
-                LEFT JOIN eod_bars b ON b.instrument_id = i.instrument_id
-                WHERE (? IS NULL OR i.kind = ?)
-                GROUP BY i.instrument_id
-                ORDER BY i.instrument_id
+                WITH matched AS (
+                    SELECT i.instrument_id, i.kind, i.price_unit, i.currency, i.mic, i.name
+                    FROM instruments i
+                    WHERE (:kind IS NULL OR i.kind = :kind)
+                      AND NOT EXISTS (
+                          SELECT 1
+                          FROM json_each(:tokens_json) tok
+                          WHERE NOT (
+                              LOWER(i.instrument_id) LIKE json_extract(tok.value, '$.pat') ESCAPE '\\'
+                              OR LOWER(i.name) LIKE json_extract(tok.value, '$.pat') ESCAPE '\\'
+                              OR LOWER(i.currency) LIKE json_extract(tok.value, '$.pat') ESCAPE '\\'
+                              OR LOWER(COALESCE(i.mic, '')) LIKE json_extract(tok.value, '$.pat') ESCAPE '\\'
+                              OR EXISTS (
+                                  SELECT 1 FROM identifiers id
+                                  WHERE id.instrument_id = i.instrument_id
+                                    AND LOWER(id.scheme || ':' || id.value)
+                                        LIKE json_extract(tok.value, '$.pat') ESCAPE '\\'
+                              )
+                              OR EXISTS (
+                                  SELECT 1 FROM json_each(json_extract(tok.value, '$.prefixes')) pfx
+                                  WHERE i.instrument_id LIKE pfx.value ESCAPE '\\'
+                              )
+                          )
+                      )
+                    ORDER BY i.instrument_id
+                    LIMIT :lim
+                )
+                SELECT
+                    m.instrument_id, m.kind, m.price_unit, m.currency, m.mic, m.name,
+                    (SELECT GROUP_CONCAT(id.scheme || ':' || id.value, ' ')
+                     FROM identifiers id WHERE id.instrument_id = m.instrument_id) AS idents,
+                    (SELECT MIN(b.trade_date) FROM eod_bars b WHERE b.instrument_id = m.instrument_id) AS min_d,
+                    (SELECT MAX(b.trade_date) FROM eod_bars b WHERE b.instrument_id = m.instrument_id) AS max_d
+                FROM matched m
+                ORDER BY m.instrument_id
                 """,
-                (kind, kind),
+                {
+                    "kind": kind,
+                    "tokens_json": json.dumps(token_specs),
+                    "lim": -1 if non_ascii_tokens else limit,
+                },
             ).fetchall()
             for r in inst_rows:
                 iid = r["instrument_id"]
                 desc = next((d for pfx, d in SERIES_PREFIX_DESCRIPTIONS.items() if iid.startswith(pfx)), "")
-                hay = " ".join(
-                    [iid, r["name"] or "", r["idents"] or "", r["currency"] or "", r["mic"] or "", desc]
-                ).lower()
-                if all(tok in hay for tok in tokens):
-                    seen_ids.add(iid)
-                    results.append(
-                        {
-                            "id": iid,
-                            "record_type": "instrument",
-                            "kind": r["kind"],
-                            "name": r["name"] or desc or iid,
-                            "currency": r["currency"],
-                            "mic": r["mic"],
-                            "price_unit": r["price_unit"],
-                            "min_date": r["min_d"],
-                            "max_date": r["max_d"],
-                        }
-                    )
-                    if len(results) >= limit:
-                        return results
+                if non_ascii_tokens:
+                    hay = " ".join(
+                        [iid, r["name"] or "", r["idents"] or "", r["currency"] or "", r["mic"] or "", desc]
+                    ).lower()
+                    if not all(tok in hay for tok in non_ascii_tokens):
+                        continue
+                seen_ids.add(iid)
+                results.append(
+                    {
+                        "id": iid,
+                        "record_type": "instrument",
+                        "kind": r["kind"],
+                        "name": r["name"] or desc or iid,
+                        "currency": r["currency"],
+                        "mic": r["mic"],
+                        "price_unit": r["price_unit"],
+                        "min_date": r["min_d"],
+                        "max_date": r["max_d"],
+                    }
+                )
+                if len(results) >= limit:
+                    return results
 
-            # 2. Search distinct eod_points series not already matched above
+            # 2. Loose index scan over eod_points PK (series_id, trade_date, provider, field)
             if kind is None or kind in {"rate", "fx", "bond"}:
                 pt_rows = conn.execute(
                     """
-                    SELECT series_id, field, MIN(trade_date) AS min_d, MAX(trade_date) AS max_d
-                    FROM eod_points
-                    GROUP BY series_id, field
-                    ORDER BY series_id
+                    WITH RECURSIVE distinct_series(series_id) AS (
+                        SELECT MIN(series_id) FROM eod_points
+                        UNION ALL
+                        SELECT (
+                            SELECT MIN(series_id) FROM eod_points
+                            WHERE series_id > distinct_series.series_id
+                        )
+                        FROM distinct_series
+                        WHERE distinct_series.series_id IS NOT NULL
+                    )
+                    SELECT
+                        s.series_id,
+                        (SELECT field FROM eod_points WHERE series_id = s.series_id LIMIT 1) AS field
+                    FROM distinct_series s
+                    WHERE s.series_id IS NOT NULL
+                    ORDER BY s.series_id
                     """
                 ).fetchall()
-                # The distinct series set is small (hundreds), so tokens are matched here, descriptions included.
+                matched_points: list[tuple[str, str, str]] = []
+                remaining = limit - len(results)
                 for r in pt_rows:
                     sid = r["series_id"]
                     if sid in seen_ids:
                         continue
+                    fld = r["field"]
                     desc = next((d for pfx, d in SERIES_PREFIX_DESCRIPTIONS.items() if sid.startswith(pfx)), "")
-                    if not desc and r["field"] == "fx_rate":
+                    if not desc and fld == "fx_rate":
                         desc = f"FX Rate {sid}"
-                    hay = f"{sid} {r['field']} {desc}".lower()
+                    hay = f"{sid} {fld} {desc}".lower()
                     if all(tok in hay for tok in tokens):
                         seen_ids.add(sid)
+                        matched_points.append((sid, fld, desc))
+                        if len(matched_points) >= remaining:
+                            break
+                if matched_points:
+                    bounds_rows = conn.execute(
+                        """
+                        SELECT
+                            j.value AS series_id,
+                            (SELECT MIN(trade_date) FROM eod_points WHERE series_id = j.value) AS min_d,
+                            (SELECT MAX(trade_date) FROM eod_points WHERE series_id = j.value) AS max_d
+                        FROM json_each(?) j
+                        """,
+                        (json.dumps([sid for sid, _, _ in matched_points]),),
+                    ).fetchall()
+                    bounds_by_sid = {r["series_id"]: (r["min_d"], r["max_d"]) for r in bounds_rows}
+                    for sid, fld, desc in matched_points:
+                        min_d, max_d = bounds_by_sid[sid]
                         results.append(
                             {
                                 "id": sid,
                                 "record_type": "point",
-                                "kind": "fx" if r["field"] == "fx_rate" else "rate",
-                                "field": r["field"],
+                                "kind": "fx" if fld == "fx_rate" else "rate",
+                                "field": fld,
                                 "name": desc or sid,
                                 "currency": "",
                                 "mic": None,
-                                "min_date": r["min_d"],
-                                "max_date": r["max_d"],
+                                "min_date": min_d,
+                                "max_date": max_d,
                             }
                         )
-                        if len(results) >= limit:
-                            return results
         return results

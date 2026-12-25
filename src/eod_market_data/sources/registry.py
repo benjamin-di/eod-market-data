@@ -83,17 +83,22 @@ SOURCE_INFO: dict[str, SourceInfo] = {
     "boe_gilts_real": SourceInfo("XLON", 5),
     "mof_jgb": SourceInfo("XTKS", 4),
     "swestr": SourceInfo("XSTO", 4),
-    "hkma_fx": SourceInfo("XHKG", 45),  # monthly bulletin
-    "hkma_hibor": SourceInfo("XHKG", 45),  # monthly bulletin
+    "hkma_fx": SourceInfo("XHKG", 45, has_history=False),  # monthly bulletin (fixed recent window)
+    "hkma_hibor": SourceInfo("XHKG", 45, has_history=False),  # monthly bulletin (fixed recent window)
     "imf_fx": SourceInfo("XNYS", 5, has_history=False),
     "worldbank_cmo": SourceInfo("XNYS", 50),  # monthly release
+}
+_PROVIDER_INFO_ALIASES: dict[str, str] = {
+    "boe_curves": "boe_ois",
+    "hkma": "hkma_hibor",
 }
 _DEFAULT_INFO = SourceInfo(has_history=False)
 
 
 def source_info(name: str) -> SourceInfo:
     """Return publication metadata; exchange sources use each target's own venue calendar."""
-    return SOURCE_INFO.get(name, _DEFAULT_INFO)
+    canonical = _PROVIDER_INFO_ALIASES.get(name, name)
+    return SOURCE_INFO.get(canonical, _DEFAULT_INFO)
 
 
 def builtin_source(name: str, calendar: Any) -> Any:

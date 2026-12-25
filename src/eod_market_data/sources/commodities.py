@@ -3,17 +3,14 @@
 from __future__ import annotations
 
 import calendar
-import io
 import json
 import math
 import re
-import xml.etree.ElementTree as ET
-import zipfile
-import zlib
 from collections.abc import Sequence
 from datetime import date, datetime, timedelta
 
 from ..models import Bar, Batch, ProviderSchemaError, ValidationError
+from ._xlsx import read_xlsx_sheet_maps
 from .base import FetchTarget, FetchTask, RowAudit, http_get_bytes, no_rows_error, sha256_bytes
 
 EIA_SPOT_URLS: dict[str, str] = {
@@ -36,7 +33,6 @@ _EIA_WEEK_RE = re.compile(r"(\d{4})\s+([A-Za-z]{3})-\s*(\d{1,2})\s+to\s+([A-Za-z
 _WB_LINK_RE = re.compile(
     r"https://" + re.escape("thedocs.worldbank.org/") + r"[^\"' <>]*CMO-Historical-Data-Monthly\.xlsx"
 )
-_XLSX_NS = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
 
 
 def parse_eia_spot_html(
@@ -282,16 +278,6 @@ class ZceFuturesSource:
         )
 
 
-def _parse_safe_xml(data: bytes) -> ET.Element:
-    head = data[:4096].upper()
-    if b"<!DOCTYPE" in head or b"<!ENTITY" in head:
-        raise ProviderSchemaError("Rejected XML containing DOCTYPE or ENTITY declaration")
-    try:
-        return ET.fromstring(data)  # noqa: S314
-    except ET.ParseError as exc:
-        raise ProviderSchemaError(f"Malformed XLSX XML: {exc}") from exc
-
-
 def parse_worldbank_cmo_xlsx(
     xlsx_bytes: bytes,
     targets: Sequence[FetchTarget],
@@ -302,63 +288,12 @@ def parse_worldbank_cmo_xlsx(
     payload_sha256: str = "",
 ) -> Batch:
     """Parse World Bank Pink Sheet `Monthly Prices` XLSX with column-letter-aware sparse cell mapping."""
-    try:
-        zf = zipfile.ZipFile(io.BytesIO(xlsx_bytes))
-    except zipfile.BadZipFile as exc:
-        raise ProviderSchemaError(f"Invalid World Bank XLSX: {exc}") from exc
-
-    with zf:
-
-        def _read_member(name: str) -> bytes:
-            info = zf.getinfo(name)
-            if info.file_size > max_xml_bytes:
-                raise ProviderSchemaError(f"World Bank XLSX member {name!r} exceeds size cap")
-            try:
-                with zf.open(info) as h:
-                    data = h.read(max_xml_bytes + 1)
-            except (zipfile.BadZipFile, zlib.error, EOFError, RuntimeError) as exc:
-                raise ProviderSchemaError(f"Corrupt World Bank XLSX member {name!r}: {exc}") from exc
-            if len(data) > max_xml_bytes:
-                raise ProviderSchemaError(f"World Bank XLSX member {name!r} uncompressed payload exceeds cap")
-            return data
-
-        wb = _parse_safe_xml(_read_member("xl/workbook.xml"))
-        sheet_idx = next(
-            (
-                i
-                for i, s in enumerate(wb.findall(".//m:sheet", _XLSX_NS), 1)
-                if (s.attrib.get("name") or "").strip().lower() == "monthly prices"
-            ),
-            None,
-        )
-        if sheet_idx is None:
-            raise ProviderSchemaError("World Bank Pink Sheet missing 'Monthly Prices' sheet")
-
-        shared: list[str] = []
-        if "xl/sharedStrings.xml" in zf.namelist():
-            sst = _parse_safe_xml(_read_member("xl/sharedStrings.xml"))
-            shared = [
-                "".join(t.text or "" for t in si.findall(".//m:t", _XLSX_NS)) for si in sst.findall(".//m:si", _XLSX_NS)
-            ]
-
-        sh = _parse_safe_xml(_read_member(f"xl/worksheets/sheet{sheet_idx}.xml"))
-        rows = sh.findall(".//m:row", _XLSX_NS)
-
-    def _row_map(r_el: ET.Element) -> dict[str, str]:
-        out: dict[str, str] = {}
-        for c in r_el.findall("m:c", _XLSX_NS):
-            col = "".join(ch for ch in c.attrib.get("r", "") if ch.isalpha())
-            v = c.find("m:v", _XLSX_NS)
-            if not col or v is None or v.text is None:
-                continue
-            out[col] = shared[int(v.text)] if c.attrib.get("t") == "s" else v.text
-        return out
+    row_maps = read_xlsx_sheet_maps(xlsx_bytes, "Monthly Prices", max_xml_bytes=max_xml_bytes)
 
     # Locate header row containing "Crude oil, Brent"
     header_idx: int | None = None
     col_by_name: dict[str, str] = {}
-    for idx, r_el in enumerate(rows[:15]):
-        rm = _row_map(r_el)
+    for idx, rm in enumerate(row_maps[:15]):
         if any("crude oil, brent" in val.lower() for val in rm.values()):
             header_idx = idx
             col_by_name = {val.strip().lower(): col for col, val in rm.items() if val.strip()}
@@ -376,8 +311,7 @@ def parse_worldbank_cmo_xlsx(
 
     bars: list[Bar] = []
     saw_row = False
-    for r_el in rows[header_idx + 1 :]:
-        rm = _row_map(r_el)
+    for rm in row_maps[header_idx + 1 :]:
         raw_m = (rm.get("A") or "").strip()
         if len(raw_m) != 7 or raw_m[4] != "M":
             continue

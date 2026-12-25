@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import asyncio
 import hmac
 import json
 import logging
@@ -23,11 +22,11 @@ from .calendars import default_calendar
 from .cli import _builtin_source
 from .db import MarketDB
 from .exports import export_fx_files
-from .mcp_server import READ_ONLY_ANNOTATIONS
-from .models import POINT_FIELD_UNITS, Batch
+from .mcp_server import register as register_mcp_tools
+from .models import POINT_FIELD_UNITS, Batch, ProviderNoDataError
 from .quality import check_points
 from .read import ReadStore
-from .service import DEFAULT_LIMIT, QueryService, execute_safe
+from .service import QueryService
 from .sources import plan_tasks
 from .sources.base import http_budget
 from .sources.registry import source_info
@@ -296,49 +295,53 @@ def _live_fetch_candidate(cand: Candidate, cache_key: str, *, cache: _LiveFetchC
             )
             if not tasks:
                 continue
-            batch = src.fetch(tasks[-1])
-            matching_bars = [b for b in batch.bars if b.instrument_id == cand.instrument_id]
-            if matching_bars:
-                bar = max(matching_bars, key=lambda b: b.trade_date)
-                result: dict[str, Any] = {
-                    "status": "ok",
-                    "type": "bar",
-                    "source": "live_cache",
-                    "instrument_id": cand.instrument_id,
-                    "currency": cand.currency,
-                    "price_unit": cand.price_unit,
-                    "freshness": bar.trade_date.isoformat(),
-                    "bar": {
-                        "date": bar.trade_date.isoformat(),
-                        "provider": bar.provider,
-                        "basis": bar.basis,
-                        "open": bar.open,
-                        "high": bar.high,
-                        "low": bar.low,
-                        "close": bar.close,
-                        "volume": bar.volume,
-                        "is_final": bar.is_final,
-                    },
-                }
-                cache.put(cache_key, result)
-                return result
-            matching_points = [p for p in batch.points if p.series_id == cand.instrument_id.removeprefix("FX:")]
-            if matching_points:
-                pt = max(matching_points, key=lambda p: p.trade_date)
-                result = {
-                    "status": "ok",
-                    "type": "point",
-                    "source": "live_cache",
-                    "series_id": pt.series_id,
-                    "field": pt.field,
-                    "currency": cand.currency,
-                    "date": pt.trade_date.isoformat(),
-                    "value": pt.value,
-                    "unit": POINT_FIELD_UNITS[pt.field],
-                    "provider": pt.provider,
-                }
-                cache.put(cache_key, result)
-                return result
+            for task in reversed(tasks[-3:]):
+                try:
+                    batch = src.fetch(task)
+                except ProviderNoDataError:
+                    continue
+                matching_bars = [b for b in batch.bars if b.instrument_id == cand.instrument_id]
+                if matching_bars:
+                    bar = max(matching_bars, key=lambda b: b.trade_date)
+                    result: dict[str, Any] = {
+                        "status": "ok",
+                        "type": "bar",
+                        "source": "live_cache",
+                        "instrument_id": cand.instrument_id,
+                        "currency": cand.currency,
+                        "price_unit": cand.price_unit,
+                        "freshness": bar.trade_date.isoformat(),
+                        "bar": {
+                            "date": bar.trade_date.isoformat(),
+                            "provider": bar.provider,
+                            "basis": bar.basis,
+                            "open": bar.open,
+                            "high": bar.high,
+                            "low": bar.low,
+                            "close": bar.close,
+                            "volume": bar.volume,
+                            "is_final": bar.is_final,
+                        },
+                    }
+                    cache.put(cache_key, result)
+                    return result
+                matching_points = [p for p in batch.points if p.series_id == cand.instrument_id.removeprefix("FX:")]
+                if matching_points:
+                    pt = max(matching_points, key=lambda p: p.trade_date)
+                    result = {
+                        "status": "ok",
+                        "type": "point",
+                        "source": "live_cache",
+                        "series_id": pt.series_id,
+                        "field": pt.field,
+                        "currency": cand.currency,
+                        "date": pt.trade_date.isoformat(),
+                        "value": pt.value,
+                        "unit": POINT_FIELD_UNITS[pt.field],
+                        "provider": pt.provider,
+                    }
+                    cache.put(cache_key, result)
+                    return result
         except Exception as exc:
             log.info("live fetch %s via %s failed: %s", cand.instrument_id, src_name, exc)
             continue
@@ -367,194 +370,14 @@ def create_mcp_server(
         mask_error_details=True,
     )
 
-    def _reg(name: str, desc: str, fn: Any) -> None:
-        mcp.tool(name=name, description=desc, annotations=READ_ONLY_ANNOTATIONS)(fn)
-
-    async def eod_status() -> dict[str, Any]:
-        def _run() -> dict[str, Any]:
-            summary = service.inspect()
-            extra = sync_status_fn() if sync_status_fn else {}
-            return {"status": "ok", "version": __version__, **summary, **extra}
-
-        return await asyncio.to_thread(execute_safe, _run)
-
-    async def eod_inspect() -> dict[str, Any]:
-        return await asyncio.to_thread(execute_safe, service.inspect)
-
-    async def eod_search(query: str, kind: str | None = None, limit: int = 20) -> dict[str, Any]:
-        return await asyncio.to_thread(execute_safe, service.search, query, kind=kind, limit=limit)
-
-    async def eod_get(query: str, on: str | None = None, providers: list[str] | None = None) -> dict[str, Any]:
-        def _run() -> dict[str, Any]:
-            res = service.get(query, on=on, providers=providers)
-            if res.get("status") == "not_tracked" and allow_live_fetch and providers is None and on is None:
-                live = _live_fetch(query, cache=live_cache)
-                if live is not None:
-                    return live
-            return res
-
-        return await asyncio.to_thread(execute_safe, _run)
-
-    async def eod_list_instruments(
-        kind: str | None = None,
-        limit: int = 100,
-        cursor: str | None = None,
-    ) -> dict[str, Any]:
-        return await asyncio.to_thread(execute_safe, service.list_instruments, kind=kind, limit=limit, cursor=cursor)
-
-    async def eod_get_series(
-        instrument_id: str,
-        start: str | None = None,
-        end: str | None = None,
-        providers: list[str] | None = None,
-        adjustment: str = "split",
-        limit: int = DEFAULT_LIMIT,
-        cursor: str | None = None,
-        order: str = "asc",
-    ) -> dict[str, Any]:
-        return await asyncio.to_thread(
-            execute_safe,
-            service.get_series,
-            instrument_id,
-            start=start,
-            end=end,
-            providers=providers,
-            adjustment=adjustment,
-            limit=limit,
-            cursor=cursor,
-            order=order,
-        )
-
-    async def eod_get_latest(instrument_id: str, providers: list[str] | None = None) -> dict[str, Any]:
-        return await asyncio.to_thread(execute_safe, service.get_latest, instrument_id, providers=providers)
-
-    async def eod_get_latest_batch(instrument_ids: list[str], providers: list[str] | None = None) -> dict[str, Any]:
-        return await asyncio.to_thread(execute_safe, service.get_latest_batch, instrument_ids, providers=providers)
-
-    async def eod_get_points(
-        series_id: str,
-        field: str,
-        start: str | None = None,
-        end: str | None = None,
-        providers: list[str] | None = None,
-        limit: int = DEFAULT_LIMIT,
-        cursor: str | None = None,
-        order: str = "asc",
-    ) -> dict[str, Any]:
-        return await asyncio.to_thread(
-            execute_safe,
-            service.get_points,
-            series_id,
-            field,
-            start=start,
-            end=end,
-            providers=providers,
-            limit=limit,
-            cursor=cursor,
-            order=order,
-        )
-
-    async def eod_get_fx_rate(
-        base_ccy: str,
-        quote_ccy: str,
-        on: str,
-        providers: list[str] | None = None,
-        max_staleness_days: int = 7,
-    ) -> dict[str, Any]:
-        return await asyncio.to_thread(
-            execute_safe,
-            service.get_fx_rate,
-            base_ccy,
-            quote_ccy,
-            on,
-            providers=providers,
-            max_staleness_days=max_staleness_days,
-        )
-
-    async def eod_get_fx_rates(
-        pairs: list[str],
-        on: str,
-        providers: list[str] | None = None,
-        max_staleness_days: int = 7,
-    ) -> dict[str, Any]:
-        return await asyncio.to_thread(
-            execute_safe,
-            service.get_fx_rates,
-            pairs,
-            on,
-            providers=providers,
-            max_staleness_days=max_staleness_days,
-        )
-
-    async def eod_get_yield_curve(
-        curve_id: str,
-        on: str,
-        providers: list[str] | None = None,
-        max_staleness_days: int = 7,
-    ) -> dict[str, Any]:
-        return await asyncio.to_thread(
-            execute_safe,
-            service.get_yield_curve,
-            curve_id,
-            on,
-            providers=providers,
-            max_staleness_days=max_staleness_days,
-        )
-
-    specs = [
-        (
-            f"{prefix}status",
-            "Report version, DB summary, and data freshness per source ('degraded' when a source is overdue).",
-            eod_status,
-        ),
-        (f"{prefix}inspect", "Summarize stored instruments, bars, points, and freshness.", eod_inspect),
-        (
-            f"{prefix}search",
-            "Search locally tracked instruments, identifiers, FX, curves, and commodities by name, ticker, or ISIN.",
-            eod_search,
-        ),
-        (
-            f"{prefix}get",
-            "Unified lookup by name, ticker, ISIN, FX pair, or curve ID across bars, points, FX, and yield curves.",
-            eod_get,
-        ),
-        (f"{prefix}list_instruments", "List stored instruments with pagination.", eod_list_instruments),
-        (
-            f"{prefix}get_series",
-            "Fetch resolved EOD OHLCV bars for an instrument. order='desc' returns the newest first.",
-            eod_get_series,
-        ),
-        (f"{prefix}get_latest", "Fetch the latest resolved EOD bar for an instrument.", eod_get_latest),
-        (
-            f"{prefix}get_latest_batch",
-            "Fetch latest resolved EOD bars for multiple instruments in a single call.",
-            eod_get_latest_batch,
-        ),
-        (
-            f"{prefix}get_points",
-            "Fetch dated scalar points for a series; read values with the returned unit "
-            "(yields are decimal fractions: 0.05 = 5%). field='fx_rate' accepts any currency pair. "
-            "order='desc' returns the newest first.",
-            eod_get_points,
-        ),
-        (
-            f"{prefix}get_fx_rate",
-            "Fetch an FX rate (direct, inverted, or single-hop pivot triangulated) on or before a date.",
-            eod_get_fx_rate,
-        ),
-        (
-            f"{prefix}get_fx_rates",
-            "Fetch multiple FX rates (e.g. ['EUR/USD', 'USD/CAD']) on or before a date in one call.",
-            eod_get_fx_rates,
-        ),
-        (
-            f"{prefix}get_yield_curve",
-            "Fetch all published tenors for a yield curve on or before a date, as decimal fractions (0.05 = 5%).",
-            eod_get_yield_curve,
-        ),
-    ]
-    for name, desc, fn in specs:
-        _reg(name, desc, fn)
+    register_mcp_tools(
+        mcp,
+        service,
+        prefix=prefix,
+        sync_status_fn=sync_status_fn if sync_status_fn is not None else (lambda: {}),
+        live_resolve_fn=(lambda query: _live_fetch(query, cache=live_cache)) if allow_live_fetch else None,
+        async_offload=True,
+    )
     return mcp
 
 

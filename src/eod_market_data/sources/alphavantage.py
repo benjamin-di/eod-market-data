@@ -15,7 +15,7 @@ from ..models import (
     ProviderSchemaError,
     ProviderUnavailableError,
 )
-from .base import FetchTask, RateLimiter, http_get_bytes, sha256_bytes
+from .base import FetchTask, RateLimiter, RowAudit, http_get_bytes, sha256_bytes
 
 ALPHAVANTAGE_BASE = "https://www.alphavantage.co/query"
 
@@ -50,17 +50,24 @@ def parse_alphavantage_daily(
         raise ProviderSchemaError(f"Alpha Vantage invalid payload: {msg}")
 
     bars: list[Bar] = []
+    audit = RowAudit()
     for ds, row in ts.items():
         if not isinstance(row, dict):
+            audit.rejected += 1
             continue
         try:
             d = date.fromisoformat(str(ds)[:10])
         except ValueError:
+            audit.rejected += 1
             continue
         if not (start <= d <= end):
+            audit.understood += 1
             continue
-        close = _opt_float(row.get("4. close"))
-        if close is None or close <= 0:
+        if "4. close" not in row:
+            audit.rejected += 1
+            continue
+        close = audit.number(row.get("4. close"), positive=True)
+        if close is None:
             continue
         open_v = _opt_float(row.get("1. open"))
         high_v = _opt_float(row.get("2. high"))
@@ -76,9 +83,14 @@ def parse_alphavantage_daily(
                 high=high_v if (high_v is not None and high_v > 0) else None,
                 low=low_v if (low_v is not None and low_v > 0) else None,
                 close=close,
-                volume=vol_v if (vol_v is not None and vol_v >= 0) else 0.0,
+                volume=vol_v if (vol_v is not None and vol_v >= 0) else None,
                 is_final=True,
             )
+        )
+    if not bars:
+        raise audit.empty_error(
+            f"Alpha Vantage returned no observations for {instrument_id} in {start}..{end}",
+            nothing_sent=len(ts) == 0,
         )
     bars.sort(key=lambda b: b.trade_date)
     return Batch(source="alphavantage", bars=tuple(bars), payload_sha256=payload_sha256)

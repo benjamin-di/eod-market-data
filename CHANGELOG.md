@@ -1,5 +1,45 @@
 # Changelog
 
+## [0.13.1] - 2026-12-26
+
+### Fixed
+
+- Reorder `CHANGELOG.md` headings (`Changed`, `Added`, `Fixed`) to satisfy release-notes validation for public export.
+
+### Upgrade
+
+- Action required: none.
+- Rollback: compatible with 0.12.2; stored SQLite schema and data are unchanged.
+
+## [0.13.0] - 2026-12-26
+
+### Changed
+
+- Unify `mcp_server.register` and `mcp_app.create_mcp_server` onto one FastMCP tool registration helper with schema-preserving async thread offload and conditional `eod_status`.
+- Rewrite `ReadStore.search()` with a `WITH matched` CTE and a recursive-CTE loose index scan over the `eod_points` primary key (no schema change).
+- Move Euronext Athens (`XATH`) calendar registration into `calendars.py` so core calendar modules no longer import legacy `calendar.py`.
+- Extract shared safe XLSX XML parsing (with `workbook.xml.rels` resolution and bounds-checked shared strings) into `sources/_xlsx.py` for `swaps` and `commodities`.
+
+### Added
+
+- Add `adjustment` (default `"split"`) to `ReadStore.latest()`, `ReadStore.latest_batch()`, `QueryService.get_latest()`, and `QueryService.get_latest_batch()`.
+- Expose optional `on` parameter on the `eod_get_latest` MCP tool.
+- Include the `[calendars]` extra in the container image so production freshness checks honor exchange holiday calendars.
+
+### Fixed
+
+- Return split-adjusted pre-split closes and volumes from `get_latest(on=...)` while keeping mixed-basis instruments free of `BasisMismatchError`.
+- Guard `ExchangeCalendarsAdapter` against `DateOutOfBounds` past calendar horizons with once-per-boundary logging and `WeekdaySessionCalendar` fallback/splicing.
+- Retry up to 3 recent `venue_date` sessions in live candidate lookups when the newest session has not published yet.
+- Clamp `BoerseFrankfurtSource` WebSocket timeouts to the active HTTP request budget, reuse a bounded module-level `ThreadPoolExecutor` in `symbology.resolve`, and send required headers with proper `_NO_ANSWER` propagation in `_search_nasdaq`.
+- Gate `sync.py` `backfilled_from` advancement on upserted rows > 0, align `TwelveDataEquitySource` bar coverage lookups in `planner.py`, mark `hkma_fx`/`hkma_hibor` as `has_history=False`, and honor `SourceInfo.max_sessions_behind` in `quality.check_db`.
+- Emit `None` instead of synthetic `0.0` volumes and distinguish `ProviderNoDataError` from `ProviderSchemaError` via `RowAudit` in `boerse_frankfurt`, `athex`, `aix`, `alphavantage`, and `twelvedata`.
+
+### Upgrade
+
+- Action required: none.
+- Rollback: compatible with 0.12.2; stored SQLite schema and data are unchanged.
+
 ## [0.12.2] - 2026-12-23
 
 ### Changed

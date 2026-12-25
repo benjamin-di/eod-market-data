@@ -131,7 +131,7 @@ def test_athex_source_uses_last_tick_of_day() -> None:
     batch = src.fetch(task)
     assert len(batch.bars) == 1
     assert batch.bars[0].close == 9.70
-    assert batch.bars[0].volume == 0.0
+    assert batch.bars[0].volume is None
 
     bad_task = FetchTask(
         "athex", (FetchTarget("XATH:BAD:EUR", "../bad", "XATH", "EUR"),), date(2026, 9, 14), date(2026, 9, 14)

@@ -2,19 +2,51 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from datetime import UTC, date, datetime, timedelta
 from itertools import pairwise
 from typing import Any
 
+from .calendars import WeekdaySessionCalendar
 from .models import POINT_FIELDS, BasisMismatchError
 from .read import ReadStore
+from .sources.registry import source_info
 
 
-def _default_expected_session(today: date) -> date:
-    d = today - timedelta(days=1)
-    while d.weekday() >= 5:
-        d -= timedelta(days=1)
-    return d
+def _staleness_finding(
+    instrument_id: str,
+    latest_date: date,
+    providers: Iterable[str],
+    *,
+    mic: str | None,
+    calendar: Any | None,
+    today: date,
+) -> dict[str, Any] | None:
+    infos = [source_info(p) for p in sorted(set(providers))]
+    best_info = min(infos, key=lambda info: info.max_sessions_behind) if infos else source_info("")
+    effective_mic = mic or best_info.calendar_mic
+    fallback_cal = WeekdaySessionCalendar()
+    cal = calendar if calendar is not None else fallback_cal
+    expected = cal.expected_session(effective_mic, today)
+    if latest_date >= expected:
+        return None
+    oldest = today - timedelta(days=400)
+    missing_from = max(latest_date, oldest) + timedelta(days=1)
+    if missing_from <= expected:
+        sessions_fn = cal.sessions_in_range if hasattr(cal, "sessions_in_range") else fallback_cal.sessions_in_range
+        behind = len(sessions_fn(effective_mic, missing_from, expected))
+    else:
+        behind = 0
+    if behind <= best_info.max_sessions_behind:
+        return None
+    return {
+        "kind": "stale_series",
+        "severity": "warn",
+        "instrument_id": instrument_id,
+        "latest_date": latest_date.isoformat(),
+        "expected_date": expected.isoformat(),
+        "mic": mic,
+    }
 
 
 def check_points(
@@ -99,22 +131,16 @@ def check_db(
             pts = [p for sid in candidates for fld in POINT_FIELDS for p in store.points(sid, fld)]
             if pts:
                 latest_pt = max(p.trade_date for p in pts)
-                expected = (
-                    calendar.expected_session(inst.mic, today)
-                    if (calendar is not None and inst.mic)
-                    else _default_expected_session(today)
+                stale = _staleness_finding(
+                    inst.instrument_id,
+                    latest_pt,
+                    (p.provider for p in pts),
+                    mic=inst.mic,
+                    calendar=calendar,
+                    today=today,
                 )
-                if latest_pt < expected:
-                    findings.append(
-                        {
-                            "kind": "stale_series",
-                            "severity": "warn",
-                            "instrument_id": inst.instrument_id,
-                            "latest_date": latest_pt.isoformat(),
-                            "expected_date": expected.isoformat(),
-                            "mic": inst.mic,
-                        }
-                    )
+                if stale is not None:
+                    findings.append(stale)
                 continue
             findings.append(
                 {
@@ -156,23 +182,18 @@ def check_db(
                             }
                         )
 
-        # 2. Staleness check against venue calendar (or weekday fallback)
+        # 2. Staleness check against venue calendar (honoring provider publication lag)
         latest_date = max(b.trade_date for b in raw)
-        if calendar is not None and inst.mic:
-            expected = calendar.expected_session(inst.mic, today)
-        else:
-            expected = _default_expected_session(today)
-        if latest_date < expected:
-            findings.append(
-                {
-                    "kind": "stale_series",
-                    "severity": "warn",
-                    "instrument_id": inst.instrument_id,
-                    "latest_date": latest_date.isoformat(),
-                    "expected_date": expected.isoformat(),
-                    "mic": inst.mic,
-                }
-            )
+        stale = _staleness_finding(
+            inst.instrument_id,
+            latest_date,
+            (b.provider for b in raw),
+            mic=inst.mic,
+            calendar=calendar,
+            today=today,
+        )
+        if stale is not None:
+            findings.append(stale)
 
         # 3. Single-day jump guard per provider (avoids false basis-mixing errors)
         providers = sorted({b.provider for b in raw})

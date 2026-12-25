@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import json
-import math
 import re
 from datetime import date
 
 from ..models import Bar, Batch, ProviderSchemaError, ValidationError
-from .base import FetchTask, http_get_bytes, sha256_bytes
+from .base import FetchTask, RowAudit, http_get_bytes, sha256_bytes
 
 ATHEX_BASE = "https://athens.euronext.com"
 _SAFE_SYMBOL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,20}$")
@@ -27,21 +26,34 @@ def parse_athex_chart_api(
         raise ProviderSchemaError("ATHEX chart-api payload must be a JSON list")
 
     last_by_day: dict[date, float] = {}
+    audit = RowAudit()
     for tick in payload:
         if not isinstance(tick, (list, tuple)) or len(tick) < 2:
+            audit.rejected += 1
             continue
         raw_ts, raw_px = tick[0], tick[1]
         if not isinstance(raw_ts, str) or len(raw_ts) < 10:
+            audit.rejected += 1
             continue
         try:
             d = date.fromisoformat(raw_ts[:10])
-            px = float(raw_px)
-        except (TypeError, ValueError):
+        except ValueError:
+            audit.rejected += 1
             continue
-        if not (start <= d <= end) or not math.isfinite(px) or px <= 0:
+        if not (start <= d <= end):
+            audit.understood += 1
+            continue
+        px = audit.number(raw_px, positive=True)
+        if px is None:
             continue
         # Ticks arrive chronologically; the day's final tick is the closing-auction print.
         last_by_day[d] = px
+
+    if not last_by_day:
+        raise audit.empty_error(
+            f"ATHEX chart-api returned no observations for {instrument_id} in {start}..{end}",
+            nothing_sent=len(payload) == 0,
+        )
 
     bars = tuple(
         Bar(
@@ -50,7 +62,7 @@ def parse_athex_chart_api(
             provider="athex",
             basis="unadjusted",
             close=px,
-            volume=0.0,
+            volume=None,
             is_final=True,
         )
         for d, px in sorted(last_by_day.items())

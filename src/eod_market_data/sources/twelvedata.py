@@ -19,7 +19,7 @@ from ..models import (
     ProviderUnavailableError,
     ValidationError,
 )
-from .base import FetchTask, RateLimiter, http_get_bytes, sha256_bytes
+from .base import FetchTask, RateLimiter, RowAudit, http_get_bytes, sha256_bytes
 
 TWELVEDATA_BASE = "https://api.twelvedata.com/time_series"
 _NY_TZ = ZoneInfo("America/New_York")
@@ -41,6 +41,16 @@ _SPOT_METAL_META: dict[str, dict[str, str]] = {
 }
 
 
+def _opt_float(raw: object) -> float | None:
+    if raw is None or raw == "" or isinstance(raw, bool):
+        return None
+    try:
+        val = float(raw)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    return val if math.isfinite(val) else None
+
+
 def parse_twelvedata_fx(
     payload: dict,
     *,
@@ -54,14 +64,34 @@ def parse_twelvedata_fx(
         if code == 429:
             raise ProviderRateLimitError("Twelve Data FX rate limit exceeded")
         raise ProviderSchemaError(f"Twelve Data FX invalid payload (code={code})")
+    values = payload.get("values")
+    if not isinstance(values, list):
+        raise ProviderSchemaError("Twelve Data FX 'values' must be a list")
     points: list[Point] = []
-    for bar in payload.get("values") or []:
-        d = date.fromisoformat(str(bar["datetime"])[:10])
-        if not (start <= d <= end):
+    audit = RowAudit()
+    for bar in values:
+        if not isinstance(bar, dict) or "datetime" not in bar:
+            audit.rejected += 1
             continue
-        close = float(bar["close"])
-        if math.isfinite(close) and close > 0:
+        try:
+            d = date.fromisoformat(str(bar["datetime"])[:10])
+        except ValueError:
+            audit.rejected += 1
+            continue
+        if not (start <= d <= end):
+            audit.understood += 1
+            continue
+        if "close" not in bar:
+            audit.rejected += 1
+            continue
+        close = audit.number(bar.get("close"), positive=True)
+        if close is not None:
             points.append(Point(series_id=series_id, trade_date=d, provider="twelvedata", field="fx_rate", value=close))
+    if not points:
+        raise audit.empty_error(
+            f"Twelve Data FX returned no observations for {series_id} in {start}..{end}",
+            nothing_sent=len(values) == 0,
+        )
     return Batch(source="twelvedata", points=tuple(points), payload_sha256=payload_sha256)
 
 
@@ -78,28 +108,50 @@ def parse_twelvedata_bars(
         if code == 429:
             raise ProviderRateLimitError("Twelve Data equity rate limit exceeded")
         raise ProviderSchemaError(f"Twelve Data equity invalid payload (code={code})")
+    values = payload.get("values")
+    if not isinstance(values, list):
+        raise ProviderSchemaError("Twelve Data equity 'values' must be a list")
     bars: list[Bar] = []
-    for row in payload.get("values") or []:
-        d = date.fromisoformat(str(row["datetime"])[:10])
-        if not (start <= d <= end):
+    audit = RowAudit()
+    for row in values:
+        if not isinstance(row, dict) or "datetime" not in row:
+            audit.rejected += 1
             continue
-        close = float(row["close"])
-        open_val = float(row["open"]) if row.get("open") else None
-        high = float(row["high"]) if row.get("high") else None
-        low = float(row["low"]) if row.get("low") else None
-        vol = float(row["volume"]) if row.get("volume") not in (None, "") else None
+        try:
+            d = date.fromisoformat(str(row["datetime"])[:10])
+        except ValueError:
+            audit.rejected += 1
+            continue
+        if not (start <= d <= end):
+            audit.understood += 1
+            continue
+        if "close" not in row:
+            audit.rejected += 1
+            continue
+        close = audit.number(row.get("close"), positive=True)
+        if close is None:
+            continue
+        open_val = _opt_float(row.get("open"))
+        high = _opt_float(row.get("high"))
+        low = _opt_float(row.get("low"))
+        vol = _opt_float(row.get("volume"))
         bars.append(
             Bar(
                 instrument_id=instrument_id,
                 trade_date=d,
                 provider="twelvedata",
-                open=open_val,
-                high=high,
-                low=low,
+                open=open_val if (open_val is not None and open_val > 0) else None,
+                high=high if (high is not None and high > 0) else None,
+                low=low if (low is not None and low > 0) else None,
                 close=close,
-                volume=vol,
+                volume=vol if (vol is not None and vol >= 0) else None,
                 basis="split_adjusted",
             )
+        )
+    if not bars:
+        raise audit.empty_error(
+            f"Twelve Data equity returned no observations for {instrument_id} in {start}..{end}",
+            nothing_sent=len(values) == 0,
         )
     bars.sort(key=lambda b: b.trade_date)
     return Batch(source="twelvedata", bars=tuple(bars), payload_sha256=payload_sha256)

@@ -158,7 +158,10 @@ def test_fetch_xetr_equity_and_xfra_bond() -> None:
     assert batch.points == ()
     assert batch.bars[0].trade_date == date(2026, 11, 3)
     assert batch.bars[0].close == 100.0
-    assert batch.bars[0].volume == 0.0
+    assert batch.bars[0].open is None
+    assert batch.bars[0].high is None
+    assert batch.bars[0].low is None
+    assert batch.bars[0].volume is None
     assert batch.bars[1].trade_date == date(2026, 11, 11)
     assert batch.bars[1].close == 101.25
     assert batch.bars[1].volume == 7.0
