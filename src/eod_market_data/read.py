@@ -545,24 +545,25 @@ class ReadStore:
         _conn: sqlite3.Connection | None = None,
     ) -> FxBook:
         """Load stored FX observations into an `FxBook` (only series that can price `pairs`, when given)."""
-        sids: str | None = None
+        # Keep optional bounds visible to SQLite's planner by omitting absent filters.
+        sql = """
+            SELECT series_id, trade_date, provider, value, is_final
+            FROM eod_points
+            WHERE field = 'fx_rate'
+        """
+        params: list[str] = []
         if pairs is not None:
-            sids = json.dumps(sorted({sid for b, q in pairs for sid in candidate_series_ids(b, q)}))
-        s_iso = start.isoformat() if start is not None else None
-        e_iso = end.isoformat() if end is not None else None
+            sql += " AND series_id IN (SELECT value FROM json_each(?))"
+            params.append(json.dumps(sorted({sid for b, q in pairs for sid in candidate_series_ids(b, q)})))
+        if start is not None:
+            sql += " AND trade_date >= ?"
+            params.append(start.isoformat())
+        if end is not None:
+            sql += " AND trade_date <= ?"
+            params.append(end.isoformat())
         with self._use_conn(_conn) as conn:
             order = list(providers) if providers is not None else self.source_policy("fx_rate", _conn=conn)
-            rows = conn.execute(
-                """
-                SELECT series_id, trade_date, provider, value, is_final
-                FROM eod_points
-                WHERE field = 'fx_rate'
-                  AND (? IS NULL OR series_id IN (SELECT value FROM json_each(?)))
-                  AND (? IS NULL OR trade_date >= ?)
-                  AND (? IS NULL OR trade_date <= ?)
-                """,
-                (sids, sids, s_iso, s_iso, e_iso, e_iso),
-            ).fetchall()
+            rows = conn.execute(sql, params).fetchall()
         return FxBook(
             (
                 (r["series_id"], date.fromisoformat(r["trade_date"]), r["provider"], r["value"], bool(r["is_final"]))

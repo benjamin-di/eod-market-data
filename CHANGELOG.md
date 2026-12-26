@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.13.5] - 2026-12-26
+
+### Changed
+
+- Load exchange rates faster for a specific date or currency pair by letting SQLite skip unrelated history.
+
+### Upgrade
+
+- Action required: none.
+- Rollback: compatible with 0.13.4. The SQLite schema and stored prices are unchanged.
+
 ## [0.13.4] - 2026-12-26
 
 ### Fixed

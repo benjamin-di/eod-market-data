@@ -1,6 +1,6 @@
 [project]
 name = "eod-market-data"
-version = "0.13.4"
+version = "0.13.5"
 description = "Store end-of-day prices, FX rates and yield curves from exchanges and central banks in SQLite. Query offline with Python, SQL, the CLI or MCP."
 readme = "README.md"
 license = "MIT"
