@@ -592,7 +592,7 @@ wheels = [
 
 [[package]]
 name = "eod-market-data"
-version = "0.13.5"
+version = "0.13.6"
 source = { editable = "." }
 
 [package.optional-dependencies]

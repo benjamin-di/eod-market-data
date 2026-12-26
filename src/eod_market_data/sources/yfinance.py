@@ -7,7 +7,7 @@ from datetime import UTC, date, datetime, timedelta
 from fractions import Fraction
 
 from ..calendars import SessionCalendar, WeekdaySessionCalendar
-from ..models import Bar, Batch, CorporateAction, ProviderUnavailableError, ReplaceWindow
+from ..models import Bar, Batch, CorporateAction, ProviderSchemaError, ProviderUnavailableError, ReplaceWindow
 from .base import FetchTask
 
 
@@ -46,7 +46,7 @@ class YFinanceSource:
 
         bars: list[Bar] = []
         actions: list[CorporateAction] = []
-        has_split = False
+        splits: dict[date, Fraction] = {}
         divisor = float(tgt.config.get("quote_divisor", 1.0))
         # Yahoo reports dividends in major currency units even for GBX/GBp (.L) tickers;
         # only scale dividends when dividend_divisor is explicitly configured.
@@ -56,7 +56,7 @@ class YFinanceSource:
         div_ccy = str(tgt.config.get("dividend_currency") or tgt.currency or "").strip().upper()
 
         if df is None or len(df) == 0:
-            return bars, actions, has_split
+            return bars, actions, splits
         if isinstance(df.columns, pd.MultiIndex):
             df = df.copy()
             df.columns = df.columns.get_level_values(0)
@@ -114,9 +114,14 @@ class YFinanceSource:
                     )
                 )
 
-            if "Stock Splits" in row and pd.notna(row["Stock Splits"]) and float(row["Stock Splits"]) > 0:
-                has_split = True
-                frac = Fraction(float(row["Stock Splits"])).limit_denominator(1000)
+            raw_split = row.get("Stock Splits")
+            ratio = float(raw_split) if pd.notna(raw_split) else 0.0
+            if not math.isfinite(ratio) or ratio < 0:
+                raise ProviderSchemaError(f"Invalid Yahoo split ratio for {tgt.symbol!r} on {d}")
+            if ratio > 0:
+                frac = Fraction(ratio).limit_denominator(1000)
+                if splits.setdefault(d, frac) != frac:
+                    raise ProviderSchemaError(f"Conflicting Yahoo split ratios for {tgt.symbol!r} on {d}")
                 actions.append(
                     CorporateAction(
                         instrument_id=tgt.instrument_id,
@@ -148,7 +153,7 @@ class YFinanceSource:
                     )
                 )
 
-        return bars, actions, has_split
+        return bars, actions, splits
 
     def fetch(self, task: FetchTask) -> Batch:
         now_utc = self._now_fn()
@@ -158,9 +163,9 @@ class YFinanceSource:
 
         for tgt in task.targets:
             df = self._download(tgt.symbol, task.start_date, task.end_date)
-            bars, actions, has_split = self._parse_frame(df, tgt, task.start_date, task.end_date, now_utc)
+            bars, actions, splits = self._parse_frame(df, tgt, task.start_date, task.end_date, now_utc)
             replace_start = task.start_date
-            if has_split:
+            if splits:
                 # Re-fetch full stored history from history_start so no pre-split bars remain stranded
                 raw_hist_start = tgt.config.get("history_start")
                 if raw_hist_start:
@@ -169,8 +174,21 @@ class YFinanceSource:
                     )
                     if hist_start < task.start_date:
                         full_df = self._download(tgt.symbol, hist_start, task.end_date)
-                        bars, actions, _ = self._parse_frame(full_df, tgt, hist_start, task.end_date, now_utc)
+                        short_dates = {bar.trade_date for bar in bars}
+                        bars, actions, full_splits = self._parse_frame(full_df, tgt, hist_start, task.end_date, now_utc)
+                        if not splits.items() <= full_splits.items():
+                            raise ProviderSchemaError(f"Yahoo refetch lost or changed a split for {tgt.symbol!r}")
+                        missing = short_dates - {bar.trade_date for bar in bars}
+                        if missing:
+                            raise ProviderSchemaError(
+                                f"Yahoo refetch dropped a close for {tgt.symbol!r} on {min(missing)}"
+                            )
                         replace_start = hist_start
+                if not bars:
+                    raise ProviderSchemaError(
+                        f"Yahoo split response for {tgt.symbol!r} ({replace_start}..{task.end_date}) "
+                        "returned no valid closes"
+                    )
                 replace_windows.append(ReplaceWindow(tgt.instrument_id, self.name, replace_start, task.end_date))
             all_bars.extend(bars)
             all_actions.extend(actions)

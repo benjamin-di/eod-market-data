@@ -47,6 +47,34 @@ def _merge_same_day_actions(actions: Sequence[CorporateAction]) -> list[Corporat
     return list(merged.values())
 
 
+def _validate_yahoo_replace_windows(conn: sqlite3.Connection, batch: Batch) -> None:
+    """Check all windows against the original history before deleting even one row."""
+    for rw in batch.replace_windows:
+        if rw.provider != "yfinance":
+            continue
+        incoming = {
+            bar.trade_date.isoformat(): bar.basis
+            for bar in batch.bars
+            if bar.instrument_id == rw.instrument_id
+            and bar.provider == rw.provider
+            and rw.start_date <= bar.trade_date <= rw.end_date
+        }
+        if not incoming:
+            raise ValidationError(f"Empty Yahoo replacement for {rw.instrument_id!r} ({rw.start_date}..{rw.end_date})")
+
+        for trade_date, basis in conn.execute(
+            """
+            SELECT trade_date, basis FROM eod_bars
+            WHERE instrument_id = ? AND provider = ? AND trade_date BETWEEN ? AND ?
+            """,
+            (rw.instrument_id, rw.provider, rw.start_date.isoformat(), rw.end_date.isoformat()),
+        ):
+            if trade_date not in incoming:
+                raise ValidationError(f"Yahoo replacement for {rw.instrument_id!r} is missing {trade_date}")
+            if incoming[trade_date] != basis:
+                raise BasisMismatchError(f"Yahoo replacement for {rw.instrument_id!r} changes basis on {trade_date}")
+
+
 class MarketDB:
     """SQLite EOD market-data store (WAL mode, transactional batch ingestion)."""
 
@@ -164,6 +192,7 @@ class MarketDB:
                     )
 
                 # 3. Atomic lookback replacement windows (e.g. split_adjusted provider post-split)
+                _validate_yahoo_replace_windows(conn, batch)
                 bars_replaced = 0
                 for rw in batch.replace_windows:
                     res = conn.execute(

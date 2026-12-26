@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.13.6] - 2026-12-27
+
+### Fixed
+
+- Keep stored Yahoo Finance prices intact if a split refresh omits historical dates or contradicts the split that triggered it. The sync reports a failure so the missing history can be investigated.
+
+### Upgrade
+
+- Action required: none.
+- Rollback: Compatible with 0.13.5 storage. The older version can discard history on an incomplete split refresh. Pause affected refreshes before reverting. Reverting cannot restore missing prices.
+
 ## [0.13.5] - 2026-12-26
 
 ### Changed
