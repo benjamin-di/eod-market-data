@@ -1,117 +1,85 @@
 # eod-market-data
 
-**Build a local market database from official exchanges and central banks.** Fetch end-of-day prices, FX rates, yield curves and commodities into SQLite. See who published each observation, refresh missing sessions and query the same file offline from Python, SQL or an MCP client.
+**Save end-of-day prices, exchange rates and yield curves in one SQLite file.** Fetch data from exchanges and central banks, then query it offline with Python or SQL. Every observation keeps its date and provider. No database server required.
 
-[![CI](https://github.com/benjamin-di/eod-market-data/actions/workflows/ci.yml/badge.svg)](https://github.com/benjamin-di/eod-market-data/actions/workflows/ci.yml) · [PyPI](https://pypi.org/project/eod-market-data/) · Python 3.11+ · No third-party dependencies in the core · [MIT](https://github.com/benjamin-di/eod-market-data/blob/main/LICENSE) · [Changelog](https://github.com/benjamin-di/eod-market-data/blob/main/CHANGELOG.md)
+[![CI](https://github.com/benjamin-di/eod-market-data/actions/workflows/ci.yml/badge.svg)](https://github.com/benjamin-di/eod-market-data/actions/workflows/ci.yml) · [PyPI](https://pypi.org/project/eod-market-data/) · Python 3.11+ · Zero dependencies in the core · [MIT](https://github.com/benjamin-di/eod-market-data/blob/main/LICENSE)
 
 ## Get the US Treasury yield curve
 
-Run these commands in a new directory. The first lookup needs internet access. No API key, configuration file or database server is required.
+Start in an empty directory. You need internet access for the first lookup. No API key or configuration file is required.
 
 ```bash
 pip install eod-market-data
-eod-data get "US 10Y" --db market.db
-eod-data get UST_PAR --db market.db --offline
+eod-data get "US 10Y" --db eod.db
+eod-data get UST_PAR --db eod.db --offline
 ```
 
-The first lookup creates `market.db` and tracks the 10-year yield. Treasury publishes maturities together, so the second command can read the whole par yield curve offline. Look for `"status": "ok"` and check the date. Here is an abbreviated, synthetic first result.
+Treasury publishes maturities together. Asking for the 10-year yield also saves the other published maturities in `eod.db`. The last command reads them offline. Check for `"status": "ok"` and look at `curve_date` to see which day you got.
 
-```json
-{"status":"ok", "series_id":"UST_PAR:10Y", "date":"2025-06-16",
- "value":0.0425, "unit":"decimal_fraction", "provider":"treasury"}
-```
+![Synthetic US Treasury par curve. The two-year yield is 3.95% and the ten-year yield is 4.25%.](https://github.com/benjamin-di/eod-market-data/raw/refs/heads/main/examples/curve.svg)
 
-**0.0425 means 4.25%.** To calculate the 10-year minus 2-year spread in basis points, read both maturities from the same observation date.
+In this synthetic example the 10-year yield sits **30 basis points** above the 2-year yield. The database stores 4.25% as `0.0425`. [Plot your own curve](https://github.com/benjamin-di/eod-market-data/blob/main/docs/treasury.md) with the included Python script.
+
+## Try a workflow
+
+[Open in Colab](https://colab.research.google.com/github/benjamin-di/eod-market-data/blob/main/examples/market-data.ipynb) · [View the Jupyter notebook](https://github.com/benjamin-di/eod-market-data/blob/main/examples/market-data.ipynb)
+
+The notebook starts with synthetic data. You can run it offline after installation or choose to fetch live observations.
+
+- [Calculate the 10Y minus 2Y spread](https://github.com/benjamin-di/eod-market-data/blob/main/docs/treasury.md) using two yields from the same day.
+- [Convert US stock prices to euros](https://github.com/benjamin-di/eod-market-data/blob/main/docs/stock-in-euros.md) using Nasdaq closes and ECB reference rates. Spot the dates missing an FX rate.
+- [Refresh a database daily](https://github.com/benjamin-di/eod-market-data/blob/main/docs/daily-refresh.md), flag overdue feeds and save a portable snapshot.
+
+## Query the file from Python
+
+Run this in the directory where you created `eod.db`. Reads stay local.
 
 ```python
-from datetime import date
+from eod_market_data import QueryService, ReadStore
 
-from eod_market_data import ReadStore
-
-store = ReadStore.open("market.db")
-curve, day = store.yield_curve("UST_PAR", date.today())
-if {"2Y", "10Y"} <= curve.keys():
-    spread = (curve["10Y"] - curve["2Y"]) * 10_000
-    print(f"{day}  10Y − 2Y = {spread:+.0f} bp")
+market = QueryService(ReadStore.open("eod.db"))
+result = market.get("US 10Y")
+if result["status"] == "ok":
+    print(result["date"], result["provider"], f"{result['value']:.2%}")
 else:
-    print("No recent 2Y/10Y pair. Run eod-data sync --db market.db and check the report.")
+    print(result["status"])
 ```
 
-![Synthetic Treasury par yields by maturity. The two-year yield is 3.95% and the ten-year yield is 4.25%, a spread of 30 basis points.](https://github.com/benjamin-di/eod-market-data/raw/refs/heads/main/examples/curve.svg)
+You can also query the `yield_curves`, `fx_rates` and `eod_bars` tables and views in SQLite. See [storage, units and provider selection](https://github.com/benjamin-di/eod-market-data/blob/main/docs/storage.md) for an offline import example.
 
-[Download the chart script](https://github.com/benjamin-di/eod-market-data/raw/refs/heads/main/examples/curve.py) and run `python curve.py market.db` to plot your data, or `python curve.py` to reproduce the synthetic example. Both write `curve.svg` in the current directory.
+## Keep a research dataset
 
-## Keep the database current
-
-`get` looks locally first. A repeat lookup can return an older observation. Use `sync` to refresh tracked sources, then `status` to check for overdue publications.
+Use `get` for lookups and `sync` to refresh tracked data. A cached result can be old. A failed first fetch can even exit successfully with `"status": "empty"`.
 
 ```bash
-eod-data sync --db market.db
-eod-data status --db market.db
+eod-data sync --db eod.db
+eod-data status --db eod.db
 ```
 
-- **No result?** A first fetch can exit successfully with `"status": "empty"`. Check the JSON and run `sync` for a per-source report. If Treasury has published no recent curve, the Python example above skips the calculation. Its default lookback is seven calendar days.
-- **Scheduled jobs** can use `sync` (exit 1 on a source failure) and `status` (exit 2 if overdue). Successful tasks are saved even when another fails. Publication delays vary. The core uses weekday calendars. Install `[calendars]` for supported exchange holidays.
-
-## What can I track?
-
-| Data | Selected sources | Access |
-| --- | --- | --- |
-| Shares and ETFs | Nasdaq, LSE, Euronext, HKEX, NSE, BSE, TWSE, B3 | Core |
-| Government yields and overnight rates | US Treasury, New York Fed, Bank of Canada, Japan Ministry of Finance | Core |
-| FX reference rates | European Central Bank, Bank of Canada | Core |
-| Swaps and overnight index swaps | DTCC, Bank of England | Core |
-| Volatility and futures | Cboe, HKEX, TAIFEX, NSE | Core |
-| Commodities | US Energy Information Administration, World Bank | Core |
-| Frankfurt listings | Börse Frankfurt | `[frankfurt]` |
-| Additional central-bank series | ECB yield curves, Bundesbank, SNB | `[centralbank]` |
-| Optional providers | Yahoo Finance via `[yfinance]`, Twelve Data and Alpha Vantage via API keys | Provider terms apply |
-
-Use this for end-of-day research, portfolio reporting and repeatable backtests. Feeds have different publication schedules, history limits and terms of use. Some provide only recent observations. Check each provider's terms before redistributing data. The MIT license covers the software.
-
-## More ways to use the same file
-
-### Look up exchange rates
+A source failure makes `sync` exit 1 while preserving successful updates. Overdue sources make `status` exit 2. Once both reports look good, save a self-contained snapshot.
 
 ```bash
-eod-data get "EUR/USD" --db market.db
-eod-data get "EUR/USD" --db market.db --offline
+eod-data snapshot --db eod.db --out research.db
 ```
 
-The ECB feed works with the core install. EUR/USD is USD per euro. The initial fetch can return a point (`value`, `date`), while a cached FX lookup returns `rate` and `obs_date`.
+Open it with `ReadStore.open_snapshot("research.db")` to repeat an analysis after the live file changes.
 
-### Track a listing and export prices
+## Market coverage
 
-```bash
-eod-data search "AAPL" --currency USD
-eod-data track "AAPL" --currency USD --db market.db --sync
-eod-data export --db market.db --out bars.csv
-```
+| Data | Selected providers |
+| --- | --- |
+| Stocks and ETFs | Nasdaq, LSE, Euronext, HKEX, NSE, BSE, TWSE, B3 |
+| Government yields and overnight rates | US Treasury, New York Fed, Bank of Canada, Japan Ministry of Finance |
+| FX reference rates | European Central Bank, Bank of Canada |
+| Swaps, futures and volatility | DTCC, Bank of England, HKEX, TAIFEX, Cboe |
+| Commodities | US Energy Information Administration, World Bank |
 
-If `track` offers multiple listings, check the venue and rerun it with `--pick N` using its candidate number. Check `bars_upserted` and any errors. `export` writes price bars only, split-adjusted by default. Use `--adjustment as_traded` or `--adjustment total_return` for other bases. Adjustments depend on the available corporate actions.
+[Find a provider by market or identifier](https://github.com/benjamin-di/eod-market-data/blob/main/docs/providers.md) to check access, units and historical limits. This is end-of-day data. Some feeds offer only recent observations. The MIT license covers the software. Check each provider’s terms before redistributing data.
 
-### Inspect the source in SQL
+## Optional integrations
 
-Query the `yield_curves` and `fx_rates` views directly. For example, run this against `market.db` to inspect recent Treasury observations.
+- The core uses weekday calendars. Install `pip install "eod-market-data[calendars]"` for supported exchange holidays.
+- `[all]` includes `calendars`, `centralbank`, `frankfurt`, `pandas`, `yaml` and `yfinance`. ECB reference FX already works in the core.
+- For MCP, install `pip install "eod-market-data[mcp]"` separately. Configure your client to launch `eod-data-mcp` over stdio with `--db` and the absolute path to your populated file. Ask for `UST_PAR` on a stored date using `eod_get_yield_curve`. Refresh the file separately.
 
-```sql
-SELECT trade_date, provider, ROUND(100 * yield_pct, 2) AS yield_percent
-FROM yield_curves
-WHERE series_id = 'UST_PAR:10Y' AND provider = 'treasury'
-ORDER BY trade_date DESC
-LIMIT 5;
-```
-
-For a reproducible analysis, save a self-contained copy with `eod-data snapshot --db market.db --out research.db` and read it with `ReadStore.open_snapshot("research.db")`.
-
-### Connect an MCP client
-
-Install `pip install "eod-market-data[mcp]"`. Configure your client's stdio server command as `eod-data-mcp` with arguments `--db` and the absolute path to your populated database. Ask for the US Treasury curve as of a date in the database using `eod_get_yield_curve` with `curve_id="UST_PAR"` and `on="YYYY-MM-DD"`. Run `sync` separately to refresh the file.
-
-## Installation and reference
-
-Install individual extras as needed, for example `pip install "eod-market-data[calendars,yaml]"`. The `[all]` extra includes `calendars`, `centralbank`, `frankfurt`, `pandas`, `yaml` and `yfinance`. Install `[mcp]` separately for the server.
-
-- [Storage, provider selection and units](https://github.com/benjamin-di/eod-market-data/blob/main/docs/storage.md)
-- [Synthetic universe configuration](https://github.com/benjamin-di/eod-market-data/blob/main/examples/universe.json) for planning a batch import
-- [Report a problem](https://github.com/benjamin-di/eod-market-data/issues) with a minimal example and synthetic data
+[Changelog](https://github.com/benjamin-di/eod-market-data/blob/main/CHANGELOG.md) · [Report a problem](https://github.com/benjamin-di/eod-market-data/issues) with a minimal example using synthetic data. Contributions that add a provider should include an offline test and a coverage entry.

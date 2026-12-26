@@ -76,3 +76,29 @@ def test_sample_chart_and_missing_tenor(tmp_path, monkeypatch):
     assert Path("curve.svg").read_text(encoding="utf-8") == (EXAMPLES / "curve.svg").read_text(encoding="utf-8")
     with pytest.raises(SystemExit):
         example["chart"]({"10Y": 0.0425}, None)
+
+
+def test_notebook_offline(tmp_path, monkeypatch):
+    """Run the distributed Python cells, including the missing-rate day, without a Jupyter dependency."""
+    import socket
+    import subprocess
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("The synthetic notebook path must run without network access or external commands")
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(socket, "getaddrinfo", unexpected)
+    monkeypatch.setattr(socket.socket, "connect", unexpected)
+    monkeypatch.setattr(subprocess, "Popen", unexpected)
+    notebook = json.loads((EXAMPLES / "market-data.ipynb").read_text(encoding="utf-8"))
+    cells = [cell for cell in notebook["cells"] if cell["cell_type"] == "code"]
+    assert all(cell["outputs"] == [] and cell["execution_count"] is None for cell in cells)
+    script = tmp_path / "notebook.py"
+    script.write_text("\n\n".join("".join(cell["source"]) for cell in cells), encoding="utf-8")
+    result = runpy.run_path(str(script))
+    assert result["spread_bp"] == pytest.approx(30)
+    assert result["rows"] == [
+        ("2025-06-17", "unadjusted", 126.0, None, None),
+        ("2025-06-16", "unadjusted", 125.0, 1.25, 100.0),
+    ]
+    assert result["snapshot"].is_file()

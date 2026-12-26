@@ -1,6 +1,6 @@
 [project]
 name = "eod-market-data"
-version = "0.13.3"
+version = "0.13.4"
 description = "Store end-of-day prices, FX rates and yield curves from exchanges and central banks in SQLite. Query offline with Python, SQL, the CLI or MCP."
 readme = "README.md"
 license = "MIT"
@@ -63,6 +63,8 @@ eod-data-mcp = "eod_market_data.mcp_app:main"
 [project.urls]
 Homepage = "https://github.com/benjamin-di/eod-market-data"
 Documentation = "https://github.com/benjamin-di/eod-market-data#readme"
+Examples = "https://github.com/benjamin-di/eod-market-data/blob/main/examples/market-data.ipynb"
+Providers = "https://github.com/benjamin-di/eod-market-data/blob/main/docs/providers.md"
 Changelog = "https://github.com/benjamin-di/eod-market-data/blob/main/CHANGELOG.md"
 Issues = "https://github.com/benjamin-di/eod-market-data/issues"
 

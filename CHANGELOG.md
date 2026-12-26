@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.13.4] - 2026-12-26
+
+### Fixed
+
+- Make the first Treasury lookup easier to reproduce with an offline notebook and worked examples for yield spreads, same-date stock conversions and daily refresh checks.
+- Document provider identifiers, access requirements and history limits alongside the examples.
+
+### Upgrade
+
+- Action required: none.
+- Rollback: compatible with 0.13.3. The database, CLI and Python interfaces are unchanged.
+
 ## [0.13.3] - 2026-12-26
 
 ### Fixed
