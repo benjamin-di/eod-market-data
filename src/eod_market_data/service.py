@@ -438,19 +438,16 @@ class QueryService:
         self, series_id: str, as_of: date, until: date | None, providers: Sequence[str] | None
     ) -> dict[str, Any] | None:
         """Newest stored point of `series_id` up to `until`; currency pairs use the FX resolver."""
-        from .models import POINT_FIELDS
-
         if _FX_PAIR_RE.fullmatch(series_id.upper()):
             base, quote = series_id.upper().split("/")
             found = self.store.fx_rate(base, quote, as_of, providers=providers)
             if found is not None:
                 rate, obs_date, prov = found
                 return self._point_payload(series_id, "fx_rate", obs_date, rate, prov)
-        for fld in sorted(POINT_FIELDS):
-            pts = self.store.points(series_id, fld, end=until, providers=providers)
-            if pts:
-                return self._point_payload(series_id, fld, pts[-1].trade_date, pts[-1].value, pts[-1].provider)
-        return None
+        point = self.store._latest_point(series_id, end=until, providers=providers)
+        if point is None:
+            return None
+        return self._point_payload(series_id, point.field, point.trade_date, point.value, point.provider)
 
     @staticmethod
     def _point_payload(series_id: str, fld: str, on: date, value: float, provider: str) -> dict[str, Any]:

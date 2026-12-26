@@ -15,6 +15,44 @@ from eod_market_data.symbology import macro_preset_candidates, resolve, targets_
 
 
 class SymbologyAndUxV07Tests(unittest.TestCase):
+    def test_latest_point_applies_field_priority_cutoff_and_provider_preference(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = MarketDB(Path(tmp) / "m.db")
+            d1, d2, d3 = date(2025, 1, 1), date(2025, 1, 2), date(2025, 1, 3)
+            db.ingest(
+                Batch(
+                    source="seed",
+                    points=(
+                        Point("SYN", d1, "a", "nav", 1),
+                        Point("SYN", d1, "b", "nav", 2),
+                        Point("SYN", d2, "a", "nav", 3),
+                        Point("SYN", d3, "c", "yield_pct", 0.04),
+                        Point("SYN", d3, "d", "yield_pct", 0.05),
+                        Point("AAA/BBB", d1, "a", "fx_rate", 1.25),
+                    ),
+                )
+            )
+            db.set_source_policy("nav", ["b", "a"])
+            store = ReadStore.open(db.path)
+            service = QueryService(store)
+            # Field priority comes first, then date, then provider priority on that date.
+            self.assertEqual(service.get("SYN")["value"], 3)
+            self.assertEqual(service.get("SYN", on=d1)["value"], 2)
+            self.assertEqual(service.get("SYN", on=d1, providers=["a", "b"])["value"], 1)
+            self.assertEqual(service.get("SYN", providers=["b"])["value"], 2)
+            self.assertEqual(service.get("SYN", providers=["d", "c"])["value"], 0.05)
+            self.assertEqual(service.get("SYN", providers=[])["status"], "empty")
+            self.assertEqual(service.get("SYN", on="2024-12-31")["status"], "empty")
+            # An exact series can still supply a stale observation after FX resolution misses.
+            self.assertEqual(service.get("AAA/BBB", on="2025-02-01")["value"], 1.25)
+            db.set_source_policy("nav", ["missing"])
+            with patch.object(store, "_connect", wraps=store._connect) as connect:
+                self.assertEqual(service._latest_point("SYN", d1, d1, None)["provider"], "a")
+                self.assertEqual(connect.call_count, 1)
+                connect.reset_mock()
+                self.assertIsNone(service._latest_point("UNKNOWN", d3, None, None))
+                self.assertEqual(connect.call_count, 1)
+
     def test_tokenized_local_search_and_unified_get(self):
         with tempfile.TemporaryDirectory() as tmp:
             db = MarketDB(Path(tmp) / "m.db")

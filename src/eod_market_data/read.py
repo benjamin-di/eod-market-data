@@ -13,6 +13,7 @@ from typing import Any
 from .actions import adjust_bars
 from .fx import FxBook, candidate_series_ids, normalize_ccy
 from .models import (
+    POINT_FIELDS,
     CorporateAction,
     Identifier,
     Instrument,
@@ -467,6 +468,47 @@ class ReadStore:
                 is_final=bool(r["is_final"]),
             )
         return [self._pick_by_preference(by_date[d], order) for d in sorted(by_date)]
+
+    def _latest_point(
+        self, series_id: str, *, end: date | None = None, providers: Sequence[str] | None = None
+    ) -> ResolvedPoint | None:
+        """Newest eligible date of the alphabetically first available point field."""
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                """
+                WITH chosen AS (
+                    SELECT field, MAX(trade_date) AS trade_date
+                    FROM eod_points
+                    WHERE series_id = :series
+                      AND field IN (SELECT value FROM json_each(:fields))
+                      AND (:end IS NULL OR trade_date <= :end)
+                      AND (:provs IS NULL OR provider IN (SELECT value FROM json_each(:provs)))
+                    GROUP BY field ORDER BY field LIMIT 1
+                )
+                SELECT field, trade_date, provider, value, is_final
+                FROM chosen JOIN eod_points USING (trade_date, field)
+                WHERE series_id = :series
+                  AND (:provs IS NULL OR provider IN (SELECT value FROM json_each(:provs)))
+                """,
+                {
+                    "series": series_id,
+                    "fields": json.dumps(sorted(POINT_FIELDS)),
+                    "end": end.isoformat() if end is not None else None,
+                    "provs": json.dumps(list(providers)) if providers is not None else None,
+                },
+            ).fetchall()
+            if not rows:
+                return None
+            order = providers if providers is not None else self.source_policy(rows[0]["field"], _conn=conn)
+        row = self._pick_by_preference({r["provider"]: r for r in rows}, order)
+        return ResolvedPoint(
+            series_id=series_id,
+            trade_date=date.fromisoformat(row["trade_date"]),
+            provider=row["provider"],
+            field=row["field"],
+            value=row["value"],
+            is_final=bool(row["is_final"]),
+        )
 
     def latest_observation(self, ids: Sequence[str], *, provider: str | None = None) -> date | None:
         """Return the newest stored date across bars and points for any of `ids`."""

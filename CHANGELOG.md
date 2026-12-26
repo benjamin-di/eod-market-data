@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.13.3] - 2026-12-26
+
+### Fixed
+
+- Fetch only the winning date's observations for single-point lookups. Long histories use one point query without changing field or provider selection.
+
+### Upgrade
+
+- Action required: none.
+- Rollback: compatible with 0.13.2. The SQLite schema and stored data are unchanged.
+
 ## [0.13.2] - 2026-12-26
 
 ### Fixed
