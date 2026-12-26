@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 350" width="920" height="350">
+<title>US Treasury par yields by maturity · Synthetic example</title>
+<rect width="920" height="350" rx="16" fill="#102538"/>
+<g font-family="DejaVu Sans, sans-serif" fill="#f4fafc">
+<text x="36" y="48" font-size="25" font-weight="bold">US Treasury par yields</text>
+<text x="37" y="75" font-size="16" fill="#b6cbd9">Synthetic example · selected maturities</text>
+<g text-anchor="end"><text x="880" y="41" fill="#b6cbd9" font-size="16">10Y − 2Y</text>
+<text x="880" y="76" font-size="30" fill="#62e2ca" font-weight="bold">+30 bp</text></g>
+<g font-size="15" text-anchor="middle">
+<path d="M90 266H880" stroke="#324b5e"/>
+<text x="49" y="271" fill="#b6cbd9">3.95%</text>
+<path d="M90 231H880" stroke="#324b5e"/>
+<text x="49" y="236" fill="#b6cbd9">4.11%</text>
+<path d="M90 196H880" stroke="#324b5e"/>
+<text x="49" y="201" fill="#b6cbd9">4.28%</text>
+<path d="M90 161H880" stroke="#324b5e"/>
+<text x="49" y="166" fill="#b6cbd9">4.44%</text>
+<path d="M90 126H880" stroke="#324b5e"/>
+<text x="49" y="131" fill="#b6cbd9">4.60%</text>
+<polyline points="108.0,190.6 182.4,212.2 256.8,233.7 331.2,255.2 405.6,266.0 480.0,261.7 554.4,244.5 628.8,222.9 703.2,201.4 777.6,136.8 852.0,126.0" fill="none" stroke="#62e2ca" stroke-width="3"/>
+<circle cx="108.0" cy="190.6" r="4" fill="#b6cbd9"/>
+<text x="108.0" y="317" fill="#b6cbd9">1M</text>
+<circle cx="182.4" cy="212.2" r="4" fill="#b6cbd9"/>
+<text x="182.4" y="317" fill="#b6cbd9">3M</text>
+<circle cx="256.8" cy="233.7" r="4" fill="#b6cbd9"/>
+<text x="256.8" y="317" fill="#b6cbd9">6M</text>
+<circle cx="331.2" cy="255.2" r="4" fill="#b6cbd9"/>
+<text x="331.2" y="317" fill="#b6cbd9">1Y</text>
+<path d="M405.6 266.0V294" stroke="#ffcf80" stroke-dasharray="4 4"/>
+<text x="393.6" y="245.0" fill="#ffcf80" font-weight="bold">3.95%</text>
+<circle cx="405.6" cy="266.0" r="6" fill="#ffcf80"/>
+<text x="405.6" y="317" fill="#ffcf80">2Y</text>
+<circle cx="480.0" cy="261.7" r="4" fill="#b6cbd9"/>
+<text x="480.0" y="317" fill="#b6cbd9">3Y</text>
+<circle cx="554.4" cy="244.5" r="4" fill="#b6cbd9"/>
+<text x="554.4" y="317" fill="#b6cbd9">5Y</text>
+<circle cx="628.8" cy="222.9" r="4" fill="#b6cbd9"/>
+<text x="628.8" y="317" fill="#b6cbd9">7Y</text>
+<path d="M703.2 201.4V294" stroke="#ffcf80" stroke-dasharray="4 4"/>
+<text x="691.2" y="180.4" fill="#ffcf80" font-weight="bold">4.25%</text>
+<circle cx="703.2" cy="201.4" r="6" fill="#ffcf80"/>
+<text x="703.2" y="317" fill="#ffcf80">10Y</text>
+<circle cx="777.6" cy="136.8" r="4" fill="#b6cbd9"/>
+<text x="777.6" y="317" fill="#b6cbd9">20Y</text>
+<circle cx="852.0" cy="126.0" r="4" fill="#b6cbd9"/>
+<text x="852.0" y="317" fill="#b6cbd9">30Y</text>
+</g></g></svg>

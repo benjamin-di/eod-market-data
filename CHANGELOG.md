@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.13.2] - 2026-12-26
+
+### Fixed
+
+- Start with a configuration-free Treasury lookup and show how to read the curve offline, refresh tracked series and calculate a spread.
+- Clarify ECB access, optional dependencies, price exports and yield units. Include a reproducible yield curve chart and a local import example.
+
+### Upgrade
+
+- Action required: none.
+- Rollback: compatible with 0.13.1. CLI behavior and SQLite storage are unchanged.
+
 ## [0.13.1] - 2026-12-26
 
 ### Fixed
