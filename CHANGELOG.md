@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.13.7] - 2026-12-30
+
+### Security
+
+- Require Python >=3.11.5 so the lockfile resolves only soupsieve 4.1.6 and drops the legacy 2.10 branch affected by CSS selector DoS advisories.
+
+### Upgrade
+
+- Action required: none.
+- Rollback: compatible with 0.13.6. The SQLite schema, CLI, and Python interfaces are unchanged.
+
 ## [0.13.6] - 2026-12-27
 
 ### Fixed
